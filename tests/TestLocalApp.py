@@ -78,7 +78,12 @@ class TestLocalApp(unittest.TestCase):
             upstream.mkdir()
             run(upstream, "init", "-q", "-b", "main")
             run(upstream, "commit", "-q", "--allow-empty", "-m", "base")
-            run(directory, "clone", "-q", str(upstream), str(local))
+            # Like the real checkout: main tracks the fork (origin), and
+            # updates come from a separate "upstream" remote.
+            fork = Path(directory) / "fork"
+            run(directory, "clone", "-q", "--bare", str(upstream), str(fork))
+            run(directory, "clone", "-q", str(fork), str(local))
+            run(local, "remote", "add", "upstream", str(upstream))
             run(local, "commit", "-q", "--allow-empty", "-m", "local change")
             self.assertFalse(check_checkout(local, git, None))
 

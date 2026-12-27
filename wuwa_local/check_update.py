@@ -3,6 +3,9 @@
 Local commits live on top of upstream, so ``merge --ff-only`` would fail.
 Merging is done by hand with ``git rebase upstream/main``.
 
+``main`` tracks the user's fork so GitHub Desktop pushes there, so this
+compares against the ``upstream`` remote (IceHe's repository) by name.
+
 Prints ``PROGRAM_AVAILABLE`` or ``PROGRAM_CURRENT``.
 """
 
@@ -12,12 +15,10 @@ import sys
 from wuwa_score.git_support import ROOT, find_git, git_environment
 
 
-def check_checkout(root, git, env):
+def check_checkout(root, git, env, remote="upstream", branch="main"):
     command = [str(git), "-C", str(root)]
-    subprocess.check_output([*command, "rev-parse", "--verify", "@{upstream}"], env=env)
-    # Plain fetch uses the tracked remote, which is IceHe's upstream.
-    subprocess.run([*command, "fetch", "--quiet"], env=env, check=True, timeout=60)
-    missing = subprocess.check_output([*command, "rev-list", "--count", "HEAD..@{upstream}"],
+    subprocess.run([*command, "fetch", "--quiet", remote, branch], env=env, check=True, timeout=60)
+    missing = subprocess.check_output([*command, "rev-list", "--count", f"HEAD..{remote}/{branch}"],
                                       env=env, text=True).strip()
     return int(missing) > 0
 
