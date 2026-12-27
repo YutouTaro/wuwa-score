@@ -47,7 +47,7 @@ def main():
             parser.error(f"无法打开截图：{error}")
     if sys.platform != "win32":
         parser.error("实时评分需要 Windows")
-    from wuwa_score.app import run
+    from wuwa_local.app import run
 
     run(args.template)
     return 0
