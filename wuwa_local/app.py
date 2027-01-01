@@ -51,7 +51,7 @@ class LocalScoreWindow(app.ScoreWindow):
             self.priority_font = tkfont.Font(root=root, family=app.FONT, size=9)
             tk.Label(self.controls, textvariable=self.priority, bg=app.BG, fg=app.MUTED,
                      font=self.priority_font, anchor="w", justify="left").grid(
-                row=1, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+                row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
             # Re-wrap when the window width changes.
             self.controls.bind("<Configure>", lambda _event: self.wrap_priority(), add="+")
 

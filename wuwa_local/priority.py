@@ -62,10 +62,3 @@ def wrap_substat_priority(priority, measure, max_width):
         else:
             lines.append(segment)
     return lines
-
-
-def format_short_probability(probability):
-    """Three significant digits, e.g. ``12.3%`` or ``0.0456%``; no exponent form."""
-    if 0 < probability < 0.00001:
-        return "<0.001%"
-    return f"{probability * 100:.3g}%"
