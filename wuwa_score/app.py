@@ -1,26 +1,32 @@
 """Live scoring window."""
 
 import logging
+import os
 from pathlib import Path
 import queue
 import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic
 import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
 
+from .analysis_window import AnalysisWindow
+from .timing import timings
+from .theme import ACCENT, BG, FONT, MUTED, PANEL, TEXT
 from .build_info import build_label
 from .capture import enable_dpi_awareness, foreground_game
 from .git_support import find_git
-from .overlay import GRADES, ScoreOverlay, paint_pull_table, score_grade
+from .overlay import CAUTION_COLOR, GRADES, ScoreOverlay, advice_color, difference, paint_pull_table, score_grade
 from .preferences import (DEFAULT_LIMITS, MODES, load_template_preferences, parse_goals,
                           parse_limits, save_template_preferences)
+from .recognition import Echo
 from .scanner import GpuStatus, scan_live
 from .scoring import (
-    calculate_echo_score, default_template, format_probability, format_template_label,
-    reload_templates, substat_tier_label, template_names,
+    calculate_echo_score, default_template, format_probability, format_target_probability, format_template_label,
+    next_roll_hint, preview_score, reload_templates, substat_tier_label, template_names,
 )
 from .template_selector import TemplateSelector
 
@@ -28,19 +34,32 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_PREFERENCES = ROOT / "cache" / "score-preferences.json"
 PROJECT_URL = "https://github.com/IceHe/wuwa-score"
 AUTHOR_URL = "https://space.bilibili.com/13378662"
-BG = "#101721"
-PANEL = "#1A2634"
-TEXT = "#F0F5FA"
-MUTED = "#9EAFBE"
-ACCENT = "#7CE5D4"
-FONT = "Microsoft YaHei UI"
+
+
+def launch_after_exit():
+    # Let the old process release OCR DLLs before start.cmd updates dependencies.
+    launcher = ROOT / "start.cmd"
+    if not launcher.is_file():
+        raise FileNotFoundError(f"找不到启动脚本 {launcher}")
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = (f"Wait-Process -Id {os.getpid()} -ErrorAction SilentlyContinue; "
+               r"& .\start.cmd; if ($LASTEXITCODE -ne 0) { "
+               "Add-Type -AssemblyName System.Windows.Forms; "
+               "[Windows.Forms.MessageBox]::Show('重新启动失败，请运行 start.cmd 查看错误。', 'wuwa-score') }")
+    return subprocess.Popen([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+                            cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 class ScoreWindow:
     def __init__(self, root, template, updates):
         self.root = root
         self.updates = updates
+        self.last_sequence = 0
+        self.quick_polls = 0
         self.echo = None
+        self.analysis = None
+        self.history = []
+        self.pinned = self.pinned_score = None
         self.pending_left = None
         self.left_score = None
         self.pulls = None
@@ -54,9 +73,11 @@ class ScoreWindow:
         manual_template = template or self.saved_template
         self.manual_template = manual_template if manual_template in choices else None
         self.last_matched_template = None
-        self.applied_template_label = self.manual_template or default_template()
+        self.active_template = self.manual_template or default_template()
+        self.applied_template_label = self.active_template
         self.update_job = None
         self.program_updated = False
+        self.restarting = False
         self.analyzing = False
         self.prefer_gpu = threading.Event()
 
@@ -64,22 +85,31 @@ class ScoreWindow:
         root.configure(background=BG)
         # Start between the two game panels so the window does not cover
         # the stats it needs to capture on a typical single-display setup.
-        offset = max(0, (root.winfo_screenwidth() - 390) // 2)
-        root.minsize(375, 642)
+        root.minsize(390, 540)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(0, weight=1)
 
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("Treeview", background=PANEL, foreground=TEXT, fieldbackground=PANEL,
-                        rowheight=25, font=(FONT, 9), borderwidth=0)
-        style.configure("Treeview.Heading", background=BG, foreground=MUTED,
+        style.configure("Treeview", bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL,
+                        background=PANEL, foreground=TEXT, fieldbackground=PANEL,
+                        rowheight=28, font=(FONT, 9), borderwidth=0)
+        style.configure("Treeview.Heading", bordercolor=BG, lightcolor=BG, darkcolor=BG,
+                        background=BG, foreground=MUTED,
                         font=(FONT, 9, "bold"))
         style.map("Treeview", background=[("selected", "#334B61")])
-        style.configure("Score.TCheckbutton", background=BG, foreground=TEXT, font=(FONT, 9))
-        style.map("Score.TCheckbutton", background=[("active", BG)],
+        for field in ("Score.TEntry", "Score.TCombobox"):
+            style.configure(field, fieldbackground=PANEL, background=PANEL, foreground=TEXT,
+                            insertcolor=TEXT, arrowcolor=ACCENT, bordercolor="#3B5066",
+                            lightcolor=PANEL, darkcolor=PANEL, padding=4)
+            style.map(field, fieldbackground=[("readonly", PANEL)], foreground=[("readonly", TEXT)],
+                      bordercolor=[("focus", ACCENT)], background=[("active", "#273748")])
+        style.configure("Score.TCheckbutton", background=BG, foreground=TEXT, font=(FONT, 9),
+                        indicatorbackground=PANEL, indicatorforeground=ACCENT, indicatorbordercolor=MUTED)
+        style.map("Score.TCheckbutton", background=[("active", BG)], indicatorbackground=[("active", PANEL)],
                   foreground=[("disabled", MUTED), ("active", TEXT)])
-        style.configure("Score.TButton", background=PANEL, foreground=TEXT,
+        style.configure("Score.TButton", bordercolor="#3B5066", lightcolor=PANEL, darkcolor=PANEL,
+                        background=PANEL, foreground=TEXT,
                         font=(FONT, 9), padding=(8, 4))
         style.map("Score.TButton", background=[("active", "#273748")],
                   foreground=[("disabled", MUTED)])
@@ -94,67 +124,73 @@ class ScoreWindow:
         content.rowconfigure(3, weight=1)
 
         controls = tk.Frame(content, background=BG)
-        controls.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        controls.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         controls.columnconfigure(1, weight=1)
         tk.Label(controls, text="评分模板", bg=BG, fg=TEXT, font=(FONT, 9)).grid(
             row=0, column=0, padx=(0, 6)
         )
         self.selector = TemplateSelector(
-            controls, choices, self.applied_template_label, self.select_template, font=(FONT, 9)
+            controls, choices, self.applied_template_label, self.select_template, font=(FONT, 9),
+            style="Score.TCombobox"
         )
         self.selector.grid(row=0, column=1, sticky="ew")
         self.auto_match = tk.BooleanVar(value=automatic)
         ttk.Checkbutton(
-            controls, style="Score.TCheckbutton", text="自动", variable=self.auto_match,
+            controls, style="Score.TCheckbutton", text="自动匹配", variable=self.auto_match,
             command=self.apply_template_preferences,
         ).grid(row=0, column=2, padx=(8, 0))
         self.topmost = tk.BooleanVar(value=switches["topmost"])
         root.attributes("-topmost", self.topmost.get())
         ttk.Checkbutton(
-            controls, style="Score.TCheckbutton", text="置顶", variable=self.topmost,
+            controls, style="Score.TCheckbutton", text="窗口置顶", variable=self.topmost,
             command=self.toggle_topmost,
-        ).grid(row=0, column=3, padx=(8, 0))
+        ).grid(row=1, column=2, padx=(8, 0), pady=(8, 0))
 
         self.status = tk.StringVar(value="等待鸣潮切到前台")
-        tk.Label(content, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 9),
-                 anchor="w").grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        tk.Label(controls, textvariable=self.status, bg=BG, fg=MUTED, font=(FONT, 9),
+                 anchor="w").grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
         scores = tk.Frame(content, background=BG)
         scores.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         scores.columnconfigure((0, 1), weight=1, uniform="scores")
-        self.current, self.current_label, self.grade = self.score_card(scores, 0, "当前评分", ACCENT)
-        self.potential, _, _ = self.score_card(scores, 1, "理论最高", TEXT)
-        probability = tk.Frame(scores, background=PANEL, padx=12, pady=3)
-        probability.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        probability.columnconfigure(0, weight=1)
+        self.current, self.current_label, self.grade, _ = self.score_card(scores, 0, "当前评分", ACCENT)
+        self.potential, _, _, self.potential_title = self.score_card(scores, 1, "理论最高", TEXT)
         self.double_crit = tk.StringVar(value="—")
         self.potential_probability = tk.StringVar(value="—")
-        for row, (label, value) in enumerate((
-            ("双暴概率", self.double_crit),
-            ("理论最高分概率", self.potential_probability),
+        self.detail_titles = []
+        for column, (title, variable) in enumerate((
+            ("双暴概率", self.double_crit), ("达成概率", self.potential_probability)
         )):
-            tk.Label(probability, text=label, bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(
-                row=row, column=0, sticky="w"
-            )
-            tk.Label(probability, textvariable=value, bg=PANEL, fg=TEXT, font=(FONT, 11, "bold")).grid(
-                row=row, column=1, sticky="e"
-            )
+            detail = tk.Frame(scores, bg=PANEL, padx=12, pady=6)
+            detail.grid(row=1, column=column, sticky="ew", padx=(0, 4) if column == 0 else (4, 0))
+            label = tk.Label(detail, text=title, bg=PANEL, fg=MUTED, font=(FONT, 9))
+            label.pack(side="left")
+            self.detail_titles.append(label)
+            tk.Label(detail, textvariable=variable, bg=PANEL, fg=TEXT,
+                     font=(FONT, 9, "bold")).pack(side="right")
 
-        goals = tk.Frame(scores, bg=PANEL, padx=8, pady=4)
-        goals.grid(row=2, column=0, columnspan=2, sticky="ew")
-        self.target_input = tk.StringVar(value=f"{self.target:g}")
-        self.threshold_input = tk.StringVar(value=f"{self.threshold:g}")
-        for label, variable in (("目标分", self.target_input), ("继续门槛 %", self.threshold_input)):
-            tk.Label(goals, text=label, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left")
-            entry = ttk.Entry(goals, textvariable=variable, width=6)
-            entry.pack(side="left", padx=4)
-            entry.bind("<Return>", self.apply_goals)
-        ttk.Button(goals, text="应用", width=5, command=self.apply_goals).pack(side="right")
-        self.forecast = tk.StringVar(value="—")
+        goals = tk.Frame(scores, bg=PANEL, padx=10, pady=7)
+        goals.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        goals.columnconfigure(0, weight=1)
+        self.forecast = tk.StringVar(value=f"目标 {self.target:g} 分")
         self.advice = tk.StringVar()
-        for row, variable, color in ((3, self.forecast, TEXT), (4, self.advice, ACCENT)):
-            tk.Label(scores, textvariable=variable, bg=PANEL, fg=color, font=(FONT, 10, "bold")).grid(
-                row=row, column=0, columnspan=2, sticky="ew")
+        self.forecast_label = tk.Label(goals, textvariable=self.forecast, bg=PANEL, fg=TEXT, anchor="w",
+                                       font=(FONT, 10, "bold"))
+        self.forecast_label.grid(row=0, column=0, sticky="ew")
+        self.advice_label = tk.Label(goals, textvariable=self.advice, bg=PANEL, fg=ACCENT, anchor="w",
+                                     font=(FONT, 10, "bold"))
+        self.advice_label.grid(row=1, column=0, sticky="ew")
+        ttk.Button(goals, text="调整目标", style="Score.TButton", width=8,
+                   command=self.open_settings).grid(row=0, column=1, rowspan=2)
+        self.roll_key = None
+        self.roll_due = None
+        self.roll_hint = tk.StringVar()
+        self.roll_label = tk.Label(goals, textvariable=self.roll_hint, bg=PANEL, fg=MUTED,
+                                   anchor="w", font=(FONT, 9))
+        self.roll_label.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.cost = tk.StringVar()
+        tk.Label(scores, textvariable=self.cost, bg=BG, fg=MUTED, font=(FONT, 9),
+                 anchor="w").grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
         columns = ("stat", "value", "tier", "score")
         self.rows = ttk.Treeview(content, columns=columns, show="headings", height=7,
@@ -171,54 +207,128 @@ class ScoreWindow:
         self.pull_panel.bind("<Configure>", self.draw_pulls)
         footer = tk.Frame(content, background=BG)
         footer.grid(row=4, column=0, sticky="ew", pady=(5, 0))
-        footer.columnconfigure(0, weight=1)
-        self.cost = tk.StringVar()
-        tk.Label(footer, textvariable=self.cost, bg=BG, fg=MUTED, font=(FONT, 9),
-                 anchor="w").grid(row=0, column=0, sticky="ew")
         layout = tk.Frame(footer, bg=BG)
-        layout.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        layout.pack(fill="x", pady=(6, 8))
         self.overlay_enabled = tk.BooleanVar(value=switches["overlay_enabled"])
         ttk.Checkbutton(
             layout, style="Score.TCheckbutton", text="游戏浮层", variable=self.overlay_enabled,
             command=self.toggle_overlay,
         ).pack(side="left")
-        modes = ttk.Combobox(layout, values=MODES, state="readonly", width=6,
+        modes = ttk.Combobox(layout, style="Score.TCombobox", values=MODES, state="readonly", width=5,
                              textvariable=self.overlay_mode)
         modes.pack(side="left", padx=6)
         modes.bind("<<ComboboxSelected>>", lambda _: self.apply_template_preferences())
-        ttk.Button(layout, text="等级设置", style="Score.TButton",
-                   command=self.edit_grades).pack(side="right")
+        self.restart_button = ttk.Button(layout, text="重启", style="Score.TButton", width=5,
+                                         command=self.restart)
+        self.restart_button.pack(side="right")
+        ttk.Button(layout, text="设置", style="Score.TButton", width=5,
+                   command=self.open_settings).pack(side="right", padx=(0, 6))
+        ttk.Button(layout, text="声骸分析", style="Score.TButton", width=8,
+                   command=self.open_analysis).pack(side="right", padx=6)
+        self.version = tk.StringVar(value=build_label(ROOT))
+        self.gpu_status = tk.StringVar(value="正在检测 GPU…")
+        tk.Label(footer, textvariable=self.version, bg=BG, fg=MUTED, font=(FONT, 8)).pack(side="left")
+        tk.Label(footer, textvariable=self.gpu_status, bg=BG, fg=MUTED, font=(FONT, 8)).pack(side="right")
+        self.create_settings(switches)
 
-        actions = tk.Frame(content, background=BG)
-        actions.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        self.program_button = ttk.Button(actions, text="更新程序", style="Score.TButton",
-                                         command=lambda: self.start_update("program"))
-        self.program_button.pack(side="left", padx=(0, 6))
-        self.update_button = ttk.Button(actions, text="更新角色权重", style="Score.TButton",
-                                        command=lambda: self.start_update("templates"))
-        self.update_button.pack(side="left")
-        self.update_status = tk.StringVar()
-        tk.Label(actions, textvariable=self.update_status, bg=BG, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left", padx=(8, 0))
+        root.update_idletasks()
+        width = max(390, root.winfo_reqwidth())
+        offset = max(0, (root.winfo_screenwidth() - width) // 2)
+        height = min(root.winfo_reqheight(), root.winfo_screenheight() - 90)
+        root.geometry(f"{width}x{height}+{offset}+48")
+        self.overlay = ScoreOverlay(root)
+        root.after(60, self.poll)
 
-        gpu_controls = tk.Frame(content, background=BG)
-        gpu_controls.grid(row=6, column=0, sticky="ew", pady=(5, 0))
+    def open_settings(self):
+        if not self.settings.winfo_ismapped():
+            self.target_input.set(f"{self.target:g}")
+            self.threshold_input.set("自动" if self.threshold is None else f"{self.threshold:g}")
+            if self.update_job is None and not self.program_updated:
+                self.update_status.set(self.version.get())
+            self.settings.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - self.settings.winfo_reqwidth()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - self.settings.winfo_reqheight()) // 2
+            self.settings.geometry(f"+{x}+{y}")
+        self.settings.deiconify()
+        self.settings.lift()
+        self.target_entry.focus_set()
+        self.target_entry.selection_range(0, "end")
+
+    def create_settings(self, switches):
+        dialog = self.settings = tk.Toplevel(self.root, bg=BG)
+        dialog.withdraw()
+        dialog.title("评分与程序设置")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.protocol("WM_DELETE_WINDOW", dialog.withdraw)
+        dialog.bind("<Escape>", lambda _: dialog.withdraw())
+        style = ttk.Style(dialog)
+        style.configure("Apply.Score.TButton", background=ACCENT, foreground=BG, bordercolor=ACCENT,
+                        lightcolor=ACCENT, darkcolor=ACCENT, font=(FONT, 9, "bold"))
+        style.map("Apply.Score.TButton", background=[("pressed", "#5ABDAF"), ("active", "#96F1E2")])
+        style.configure("Panel.Score.TCheckbutton", background=PANEL, indicatorbackground=BG)
+        style.map("Panel.Score.TCheckbutton", background=[("active", PANEL)])
+
+        content = tk.Frame(dialog, bg=BG, padx=14, pady=12)
+        content.pack(fill="both", expand=True)
+
+        def section(title, status=None):
+            frame = tk.Frame(content, bg=PANEL, padx=14, pady=12)
+            frame.pack(fill="x", pady=(0, 10))
+            frame.columnconfigure((0, 1), weight=1, uniform="fields")
+            heading = tk.Frame(frame, bg=PANEL)
+            heading.grid(row=0, column=0, columnspan=2, sticky="ew")
+            tk.Label(heading, text=title, bg=PANEL, fg=ACCENT, font=(FONT, 10, "bold")).pack(side="left")
+            if status is not None:
+                tk.Label(heading, textvariable=status, bg=PANEL, fg=MUTED,
+                         font=(FONT, 9)).pack(side="right", padx=(8, 0))
+            return frame
+
+        def pair(left, right, row, gap=8):
+            left.grid(row=row, column=0, sticky="ew", padx=(0, 5), pady=(gap, 0))
+            right.grid(row=row, column=1, sticky="ew", padx=(5, 0), pady=(gap, 0))
+
+        goals = section("评分设置")
+        self.target_input = tk.StringVar(value=f"{self.target:g}")
+        self.threshold_input = tk.StringVar(value="自动" if self.threshold is None else f"{self.threshold:g}")
+        for col, label in enumerate(("目标分（0–50）", "继续门槛（%）")):
+            tk.Label(goals, text=label, bg=PANEL, fg=TEXT, font=(FONT, 9)).grid(
+                row=1, column=col, sticky="w", padx=(5 * col, 0), pady=(8, 4))
+        self.target_entry = ttk.Entry(goals, style="Score.TEntry", textvariable=self.target_input, width=16)
+        threshold = ttk.Combobox(goals, style="Score.TCombobox", textvariable=self.threshold_input,
+                                 width=16, values=("自动", "0", "0.1", "1", "5"))
+        pair(self.target_entry, threshold, 2, gap=0)
+        self.target_entry.bind("<Return>", self.apply_goals)
+        threshold.bind("<Return>", self.apply_goals)
+        tk.Label(goals, text="门槛随剩余调谐次数自动调整，也可手动输入 0–100%。",
+                 bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        pair(ttk.Button(goals, text="等级设置", style="Score.TButton", command=self.edit_grades),
+             ttk.Button(goals, text="应用目标", style="Apply.Score.TButton", command=self.apply_goals), 4)
+
+        gpu_controls = section("文字识别")
         self.gpu_selected = tk.BooleanVar(value=switches["prefer_gpu"])
         if self.gpu_selected.get():
             self.prefer_gpu.set()
         self.gpu_active = False
-        self.gpu_status = tk.StringVar(value="正在检测 GPU…")
         self.gpu_button = ttk.Checkbutton(
-            gpu_controls, style="Score.TCheckbutton", text="优先使用 GPU",
+            gpu_controls, style="Panel.Score.TCheckbutton", text="优先使用 GPU",
             variable=self.gpu_selected, command=self.select_gpu,
         )
         self.gpu_button.state(["disabled"])
-        self.gpu_button.pack(side="left")
-        tk.Label(gpu_controls, textvariable=self.gpu_status, bg=BG, fg=MUTED,
-                 font=(FONT, 9)).pack(side="right")
+        self.gpu_button.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        tk.Label(gpu_controls, textvariable=self.gpu_status, bg=PANEL, fg=MUTED,
+                 font=(FONT, 9)).grid(row=1, column=1, sticky="e", pady=(8, 0))
 
+        self.update_status = tk.StringVar(value=self.version.get())
+        actions = section("版本更新", self.update_status)
+        self.program_button = ttk.Button(actions, text="更新程序", style="Score.TButton",
+                                         command=lambda: self.start_update("program"))
+        self.update_button = ttk.Button(actions, text="更新角色权重", style="Score.TButton",
+                                        command=lambda: self.start_update("templates"))
+        pair(self.program_button, self.update_button, 1)
         credits = tk.Frame(content, background=BG)
-        credits.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        credits.pack(fill="x")
         tk.Label(credits, text="作者", bg=BG, fg=MUTED, font=(FONT, 9)).pack(side="left")
         ttk.Button(
             credits, text="IceHe何瀚清", style="Score.Link.TButton", cursor="hand2",
@@ -229,33 +339,25 @@ class ScoreWindow:
             command=lambda: webbrowser.open_new_tab(PROJECT_URL),
         ).pack(side="right")
 
-        tk.Label(content, text=build_label(ROOT), bg=BG, fg=MUTED,
-                 font=(FONT, 9), anchor="w").grid(row=8, column=0, sticky="ew", pady=(2, 0))
-
-        root.update_idletasks()
-        height = min(max(642, root.winfo_reqheight()), root.winfo_screenheight() - 90)
-        root.geometry(f"{max(390, root.winfo_reqwidth())}x{height}+{offset}+48")
-        self.overlay = ScoreOverlay(root)
-        root.after(60, self.poll)
-
     @staticmethod
     def score_card(parent, column, label, color):
         card = tk.Frame(parent, background=PANEL, padx=12, pady=5)
         card.grid(row=0, column=column, sticky="ew", padx=(0, 4) if column == 0 else (4, 0))
         header = tk.Frame(card, bg=PANEL)
         header.pack(fill="x")
-        tk.Label(header, text=label, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        title = tk.Label(header, text=label, bg=PANEL, fg=MUTED, font=(FONT, 9))
+        title.pack(side="left")
         grade = tk.Label(header, bg=PANEL, font=(FONT, 10, "bold"))
         grade.pack(side="right")
         value = tk.StringVar(value="—")
         number = tk.Label(card, textvariable=value, bg=PANEL, fg=color, font=(FONT, 23, "bold"))
         number.pack(anchor="w")
-        return value, number, grade
+        return value, number, grade, title
 
     def edit_grades(self):
-        dialog = tk.Toplevel(self.root, bg=BG, padx=16, pady=12)
+        dialog = tk.Toplevel(self.settings, bg=BG, padx=16, pady=12)
         dialog.title("等级设置")
-        dialog.transient(self.root)
+        dialog.transient(self.settings)
         dialog.resizable(False, False)
         tk.Label(dialog, text="各等级最低分（0–50）", bg=BG, fg=TEXT).grid(columnspan=2)
         inputs = []
@@ -294,11 +396,13 @@ class ScoreWindow:
         try:
             self.target, self.threshold = parse_goals(self.target_input.get(), self.threshold_input.get())
         except ValueError:
-            messagebox.showerror("输入无效", "目标分范围为 0–50，继续门槛范围为 0–100%。")
+            messagebox.showerror("输入无效", "目标分范围为 0–50，继续门槛请选「自动」或输入 0–100%。",
+                                 parent=self.settings)
             return
         self.target_input.set(f"{self.target:g}")
-        self.threshold_input.set(f"{self.threshold:g}")
+        self.threshold_input.set("自动" if self.threshold is None else f"{self.threshold:g}")
         self.apply_template_preferences()
+        self.settings.withdraw()
 
     def toggle_topmost(self):
         self.root.attributes("-topmost", self.topmost.get())
@@ -343,6 +447,19 @@ class ScoreWindow:
             self.gpu_button.state(["disabled"])
             self.gpu_status.set("GPU 不可用 · 使用 CPU")
 
+    def restart(self):
+        if self.update_job is not None or self.restart_button.instate(["disabled"]):
+            return
+        self.restart_button.state(["disabled"])
+        try:
+            launch_after_exit()
+        except OSError as error:
+            self.restart_button.state(["!disabled"])
+            messagebox.showerror("重启失败", str(error), parent=self.root)
+            return
+        self.restarting = True
+        self.root.destroy()
+
     def start_update(self, target):
         if self.update_job is not None or self.program_updated:
             return
@@ -377,6 +494,7 @@ class ScoreWindow:
             return
 
         self.update_job = process, output, target, title
+        self.restart_button.state(["disabled"])
         self.program_button.state(["disabled"])
         self.update_button.state(["disabled"])
         self.update_status.set("正在安装 Git 并更新…" if install_git else "正在检查更新…")
@@ -390,20 +508,23 @@ class ScoreWindow:
             return
 
         self.update_job = None
+        self.restart_button.state(["!disabled"])
         with output:
             output.seek(0)
             details = output.read().decode("utf-8", errors="replace").strip()
         self.program_updated = code == 0 and target == "program" and details.endswith("PROGRAM_UPDATED")
         if self.program_updated:
             self.update_status.set("已更新 · 请重启")
-            messagebox.showinfo(title, "程序已更新。关闭窗口后，双击 start.cmd 重新启动即可生效。",
-                                parent=self.root)
+            if messagebox.askyesno(title, "程序已更新，是否立即重启？\n也可以稍后点击主窗口的「重启」。",
+                                   parent=self.settings if self.settings.winfo_viewable() else self.root):
+                self.restart()
             return
         self.program_button.state(["!disabled"])
         self.update_button.state(["!disabled"])
         if code != 0:
             self.show_update_error(title, details[-1400:] or f"更新脚本退出，错误码 {code}")
         elif target == "program":
+            self.version.set(build_label(ROOT))
             self.update_status.set("程序已是最新")
         else:
             self.reload_updated_templates(title)
@@ -415,6 +536,7 @@ class ScoreWindow:
             self.show_update_error(title, f"无法加载权重文件。当前评分继续使用已加载的权重。\n\n{error}")
             return
 
+        self.roll_key = None
         choices = template_names()
         if self.manual_template not in choices:
             self.manual_template = self.saved_template if self.saved_template in choices else None
@@ -430,17 +552,34 @@ class ScoreWindow:
         messagebox.showerror(title, details, parent=self.root)
 
     def poll(self):
-        for _ in range(10):
+        events = []
+        for _ in range(64):
             try:
                 update = self.updates.get_nowait()
             except queue.Empty:
                 break
+            if not isinstance(update, GpuStatus) and update.sequence:
+                if update.sequence <= self.last_sequence:
+                    continue
+                self.last_sequence = update.sequence
+            # Coalesce pending paints but preserve explicit clears, pulls and device events.
+            if (events and getattr(events[-1], "echo", None) and
+                    (getattr(update, "echo", None) or (getattr(update, "clear", False) and not update.keep_left))):
+                events[-1] = update
+            else:
+                events.append(update)
+        painted = None
+        for update in events:
             if isinstance(update, GpuStatus):
                 self.update_gpu_status(update)
                 continue
+            timings.end("ui_queue", update.queued)
+            painted = update
             self.status.set(update.status)
-            if update.keep_left and self.game == update.game and self.left_score is not None:
-                self.pending_left = (self.echo, self.left_score, self.applied_template_label)
+            if update.left_only:
+                self.pending_left = update.left_only
+            elif update.keep_left and self.game == update.game and self.left_score is not None:
+                self.pending_left = self.echo.comparison_left
             elif not update.keep_left:
                 self.pending_left = None
             self.game = update.game
@@ -448,10 +587,27 @@ class ScoreWindow:
             if update.echo is not None or update.clear:
                 self.echo = update.echo
                 self.pulls = update.pulls
+                if self.echo and not self.echo.review:
+                    self.remember_echo(self.echo)
                 self.render()
         self.poll_update()
+        if self.restarting:
+            return
+        # Expensive conditional distributions can wait until the first score is visible.
+        if self.roll_due is not None and monotonic() >= self.roll_due and not self.analyzing:
+            self.roll_due = None
+            self.roll_hint.set(next_roll_hint(self.active_template, self.echo, self.score))
         self.refresh_overlay()
-        self.root.after(60, self.poll)
+        if painted and painted.echo and painted.started is not None and self.overlay.drawn is not None:
+            key = "preview" if (painted.echo.review or (painted.echo.comparison_left
+                                 and painted.echo.comparison_left.review)) else "confirmed"
+            self.root.after_idle(timings.end, "observed_to_ui_" + key, painted.started)
+        if events:
+            # Drain clear/score pairs promptly during consecutive selections.
+            self.quick_polls = 75 if self.game and (self.analyzing or self.echo) else 10
+        elif self.quick_polls:
+            self.quick_polls -= 1
+        self.root.after(16 if self.quick_polls else 60, self.poll)
 
     def refresh_overlay(self):
         if not self.overlay_enabled.get() or self.game is None or foreground_game() != self.game:
@@ -459,14 +615,17 @@ class ScoreWindow:
         elif self.pulls is not None:
             self.overlay.show(self.game, pulls=self.pulls)
         elif self.analyzing and self.pending_left:
-            echo, left_score, template = self.pending_left
-            self.overlay.show(self.game, echo, None, template, mode=self.overlay_mode.get(),
-                              limits=self.limits, left_score=left_score)
+            left = self.pending_left
+            # A missing candidate has no right-side geometry. Only the left badge is painted.
+            self.overlay.show(self.game, left, None, self.active_template,
+                              mode=self.overlay_mode.get(), limits=self.limits,
+                              left_score=preview_score(self.active_template, left))
         elif self.analyzing:
             self.overlay.show(self.game, status=self.status.get())
         elif self.score is not None:
             self.overlay.show(self.game, self.echo, self.score, self.applied_template_label,
-                              mode=self.overlay_mode.get(), limits=self.limits, left_score=self.left_score)
+                              mode=self.overlay_mode.get(), limits=self.limits, left_score=self.left_score,
+                              pinned_score=self.pinned_score, roll_hint=self.roll_hint.get())
         else:
             self.overlay.hide()
 
@@ -476,7 +635,64 @@ class ScoreWindow:
         if self.pulls is not None and width >= 300:
             paint_pull_table(self.pull_panel, 1, 1, width - 2, self.pulls)
 
+    @staticmethod
+    def stat_snapshot(echo):
+        return Echo(echo.cost, echo.main_rows, echo.sub_rows)
+
+    def remember_echo(self, echo):
+        # Store only the displayed stats, never frame data, equipment or account context.
+        entry = self.stat_snapshot(echo)
+        if entry in self.history:
+            self.history.remove(entry)
+        self.history.insert(0, entry)
+        del self.history[100:]
+
+    def open_analysis(self):
+        if self.analysis is None:
+            self.analysis = AnalysisWindow(self)
+        else:
+            self.analysis.window.deiconify()
+            self.analysis.window.lift()
+
+    def toggle_pin(self):
+        self.pin_echo(None if self.pinned else self.echo)
+
+    def pin_echo(self, echo):
+        if echo and echo.review:
+            return
+        self.pinned = self.stat_snapshot(echo) if echo else None
+        self.render()
+        if self.pinned and self.analysis:
+            self.analysis.switch(2)
+
     def render(self):
+        self.left_score = self.pinned_score = None
+        if self.echo is None:
+            automatic = self.last_matched_template if self.auto_match.get() else None
+            self.active_template = automatic or self.manual_template or default_template()
+        self._render_current()
+        if self.analysis:
+            self.analysis.refresh()
+
+    def score_panel(self, template, echo, *, preview=False):
+        if echo.review or preview:
+            return preview_score(template, echo)
+        return calculate_echo_score(template, echo.cost, echo.main_rows, echo.sub_rows,
+                                    target=self.target, threshold=self.threshold)
+
+    def schedule_prediction(self, key=None):
+        if key != self.roll_key:
+            self.roll_key = key
+            self.roll_due = monotonic() + .15 if key else None
+            self.roll_hint.set("")
+        if key:
+            self.roll_label.grid()
+        else:
+            self.roll_label.grid_remove()
+
+    def _render_current(self):
+        if self.pulls is not None or not self.echo or self.echo.review or len(self.echo.sub_rows) >= 5:
+            self.schedule_prediction()
         if self.pulls is not None:
             self.score = None
             self.cost.set("")
@@ -486,6 +702,14 @@ class ScoreWindow:
             return
         self.pull_panel.grid_remove()
         self.rows.delete(*self.rows.get_children())
+        done = self.echo is not None and not self.echo.review and len(self.echo.sub_rows) == 5
+        self.potential_title.configure(text="目标分" if done else "理论最高")
+        self.detail_titles[0].configure(text="双暴" if done else "双暴概率")
+        self.detail_titles[1].configure(text="目标分差" if done else "达成概率")
+        if done:
+            self.forecast_label.grid_remove()
+        else:
+            self.forecast_label.grid()
         if self.echo is None:
             self.score = None
             self.current.set("—")
@@ -494,7 +718,7 @@ class ScoreWindow:
             self.potential.set("—")
             self.double_crit.set("—")
             self.potential_probability.set("—")
-            self.forecast.set("—")
+            self.forecast.set(f"目标 {self.target:g} 分")
             self.advice.set("")
             self.cost.set("")
             return
@@ -502,33 +726,44 @@ class ScoreWindow:
         echo = self.echo
         automatic = self.auto_match.get()
         matched = echo.automatic_template if automatic else None
-        if matched is not None:
+        if matched is not None and not echo.review:
             self.last_matched_template = matched
-        automatic_template = self.last_matched_template if automatic else None
+        automatic_template = (matched or self.last_matched_template) if automatic else None
         template = automatic_template or self.manual_template or default_template()
+        self.active_template = template
+        if self.pinned:
+            self.pinned_score = self.score_panel(template, self.pinned, preview=bool(echo.review))
         self.applied_template_label = format_template_label(
             template, automatic=matched is not None,
             reused=automatic_template is not None and matched is None,
             user_specified=self.manual_template is not None or not automatic,
         )
-        score = calculate_echo_score(template, echo.cost, echo.main_rows, echo.sub_rows,
-                                     target=self.target, threshold=self.threshold)
+        score = self.score_panel(template, echo)
         left = echo.comparison_left
-        self.left_score = calculate_echo_score(
-            template, left.cost, left.main_rows, left.sub_rows,
-            target=self.target, threshold=self.threshold,
-        ) if left else None
-        self.forecast.set(f"≥ {score.target:g} 分  {format_probability(score.target_probability)}"
-                          f"    ·    期望 {score.expected_score:.2f}")
-        self.advice.set(score.advice)
+        self.left_score = self.score_panel(template, left, preview=True) if left else None
+        self.advice_label.configure(fg=CAUTION_COLOR if echo.review else advice_color(score))
+        if echo.review:
+            for variable in (self.potential, self.double_crit, self.potential_probability, self.forecast):
+                variable.set("—")
+            self.advice.set("暂估 · " + echo.review)
+        elif done:
+            self.forecast.set("")
+            self.advice.set(score.advice)
+            self.potential.set(f"{score.target:g}")
+            self.double_crit.set("已集齐" if score.double_crit_probability == 1 else "未集齐")
+            self.potential_probability.set(difference(score.current_score, score.target))
+        else:
+            self.schedule_prediction((template, echo.cost, echo.main_rows, echo.sub_rows, self.target))
+            self.forecast.set(f"≥ {score.target:g} 分  ·  达标率 {format_target_probability(score.target_probability)}")
+            self.advice.set(score.advice)
+            self.potential.set(f"{score.potential_score:.2f}")
+            self.double_crit.set(f"{score.double_crit_probability:.2%}")
+            self.potential_probability.set(format_probability(score.potential_score_probability))
         self.score = score
         grade, color = score_grade(score.current_score, self.limits)
         self.grade.configure(text=grade, fg=color)
         self.current_label.configure(fg=color)
         self.current.set(f"{score.current_score:.2f}")
-        self.potential.set(f"{score.potential_score:.2f}")
-        self.double_crit.set(f"{score.double_crit_probability:.2%}")
-        self.potential_probability.set(format_probability(score.potential_score_probability))
         self.cost.set(f"{echo.cost} COST   ·   {self.applied_template_label}")
         for index, (row, points) in enumerate(zip(echo.main_rows + echo.sub_rows, score.row_scores)):
             main = index < len(echo.main_rows)
@@ -551,6 +786,7 @@ def run(template):
     finally:
         stop.set()
         worker.join()
+        timings.save()
         if window.update_job is not None:
             _, output, _, _ = window.update_job
             output.close()

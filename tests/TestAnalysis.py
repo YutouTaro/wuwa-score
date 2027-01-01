@@ -1,0 +1,94 @@
+from dataclasses import replace
+from unittest import TestCase
+from unittest.mock import patch
+
+from wuwa_score import scoring
+from wuwa_score.analysis_window import comparison_rows
+from wuwa_score.recognition import Echo, StatRow
+from wuwa_score.scoring import (calculate_echo_score, default_template, double_crit_target_probability,
+                                next_rolls, rank_templates)
+
+
+def sample(count=3):
+    main = (StatRow("攻击%", 30, "30%"), StatRow("攻击", 100, "100"))
+    rows = (StatRow("暴击", 7.5, "7.5%"), StatRow("攻击%", 8.6, "8.6%"),
+            StatRow("重击", 7.1, "7.1%"), StatRow("攻击", 40, "40"),
+            StatRow("防御", 50, "50"))
+    return Echo(3, main, rows[:count])
+
+
+class TestAnalysis(TestCase):
+    def test_rankings_match_full_score_and_skip_forecast(self):
+        echo = sample()
+        with patch.object(scoring, "_remaining_distribution", side_effect=AssertionError):
+            ranked = rank_templates(echo)
+        self.assertNotIn(default_template(), dict(ranked))
+        self.assertEqual(ranked, sorted(ranked, key=lambda pair: (-pair[1], pair[0])))
+        best = {}
+        for name, (role, _, _) in scoring._catalog.options.items():
+            if role != "default":
+                score = calculate_echo_score(name, echo.cost, echo.main_rows, echo.sub_rows)
+                best[role] = max(best.get(role, 0), score.current_score)
+        self.assertEqual(len(best), len(ranked))
+        self.assertEqual(best, {scoring._catalog.options[name][0]: points for name, points in ranked})
+
+    def test_hint_prioritizes_conditional_odds_over_average_gain(self):
+        echo = sample(4)
+        score = calculate_echo_score(default_template(), echo.cost, echo.main_rows, echo.sub_rows, target=35)
+        rolls = [scoring.NextRoll("攻击%", 1, 10, 6, 1, .25),
+                 scoring.NextRoll("共鸣技能", 3, 8, 5, 1, .3)]
+        with patch.object(scoring, "next_rolls", return_value=rolls):
+            self.assertEqual(scoring.next_roll_hint(default_template(), echo, score),
+                             "下条若出共鸣技能 · 平均 +5.00 分 · 达标率 30.00%")
+            self.assertEqual(scoring.next_roll_hint(default_template(), sample(5), score), "")
+            self.assertNotIn("达标率", scoring.next_roll_hint(
+                default_template(), echo, replace(score, target_probability=0)))
+
+    def test_next_rolls_reconstruct_overall_forecast(self):
+        for count in range(5):
+            echo = sample(count)
+            for target in (0, 32.51, 50):
+                score = calculate_echo_score(default_template(), 3, echo.main_rows, echo.sub_rows, target=target)
+                rolls = next_rolls(default_template(), echo, target)
+                self.assertEqual({r.name for r in rolls},
+                                 set(scoring.SUBSTAT_TIERS) - {r.stat_name for r in echo.sub_rows})
+                self.assertAlmostEqual(sum(r.target_probability for r in rolls) / len(rolls),
+                                       score.target_probability, places=10)
+                gain = sum(r.mean for r in rolls) / len(rolls)
+                self.assertAlmostEqual(score.current_score + gain * (5 - count), score.expected_score, delta=.00501)
+        self.assertEqual(next_rolls(default_template(), sample(5), 40), [])
+
+    def test_joint_crit_probability_accounts_for_scoring_and_missing_slots(self):
+        template = {"score_max": [50] * 3, "sub_props": {"暴击": 2, "暴击伤害": 1}}
+        with patch.object(scoring, "_selected_template", return_value=template):
+            def chance(rows, target):
+                return double_crit_target_probability("test", Echo(3, (), tuple(rows)), target)
+            other = sample(5).sub_rows[1:]
+            crit = StatRow("暴击", 10.5, "10.5%")
+            damage = StatRow("暴击伤害", 21, "21%")
+            self.assertEqual(chance(other, 0), 0)
+            self.assertAlmostEqual(chance(other[:3], 42), .03 ** 2 / 45)
+            self.assertAlmostEqual(chance(other[:3] + (crit,), 42), .03 / 9)
+            self.assertEqual(chance(other[:3] + (crit, damage), 42), 1)
+            self.assertEqual(chance(other[:3] + (crit, damage), 42.01), 0)
+            self.assertAlmostEqual(chance((), 0), 5 * 4 / (13 * 12))
+
+    def test_joint_never_exceeds_either_marginal(self):
+        for n in range(6):
+            echo = sample(n)
+            score = calculate_echo_score(default_template(), 3, echo.main_rows, echo.sub_rows, target=30)
+            joint = double_crit_target_probability(default_template(), echo, 30)
+            self.assertLessEqual(joint, min(score.double_crit_probability, score.target_probability) + 1e-12)
+            self.assertAlmostEqual(double_crit_target_probability(default_template(), echo, 0),
+                                   score.double_crit_probability)
+
+    def test_alignment_distinguishes_main_from_sub_and_ignores_order(self):
+        first = sample()
+        other = replace(first, sub_rows=first.sub_rows[1:][::-1])
+        a = calculate_echo_score(default_template(), 3, first.main_rows, first.sub_rows)
+        b = calculate_echo_score(default_template(), 3, other.main_rows, other.sub_rows)
+        rows = list(comparison_rows(first, a, other, b))
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[2][2], "—")
+        self.assertEqual(rows[3], ("攻击%", "8.6%", "8.6%", "0.00"))
+        self.assertAlmostEqual(sum(float(row[3]) for row in rows), b.current_score - a.current_score)

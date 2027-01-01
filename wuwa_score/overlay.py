@@ -4,10 +4,11 @@ import ctypes
 from ctypes import wintypes
 import tkinter as tk
 from tkinter import font
+from time import monotonic
 
 from .convene import PULL_COST
 from .preferences import DEFAULT_LIMITS
-from .scoring import format_probability, substat_tier
+from .scoring import format_probability, format_target_probability, substat_tier
 
 
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -40,6 +41,12 @@ MAIN_COLOR = "#7CE5D4"
 TIER_COLOR = "#A8D7FF"
 LOW_TIER_COLOR = "#A8D7B1"
 HIGH_TIER_COLOR = "#FFD187"
+CONTINUE_COLOR = "#65ED96"
+CAUTION_COLOR = "#FFD187"
+STOP_COLOR = "#FF8282"
+POTENTIAL_COLOR = "#B4C3D4"
+TEMPLATE_COLOR = "#98ACBF"
+GAIN_SECONDS = 1.6
 FONT = "Microsoft YaHei UI"
 
 
@@ -47,6 +54,31 @@ GRADES = (
     ("SSS", "#FFDC65"), ("SS", "#FFA55E"), ("S", "#D3A2FF"),
     ("A", "#79BFFF"), ("B", "#78DEA1"), ("C", "#B2BDCB"),
 )
+
+
+def difference(current, reference):
+    delta = round(current - reference, 2)
+    return f"{delta:+.2f}" if delta else "0.00"
+
+
+def advice_color(score):
+    if score.current_score >= score.target:
+        return CONTINUE_COLOR
+    chance = score.target_probability * 100
+    if not chance:
+        return STOP_COLOR
+    # Visual cue only. Do not change the decision at the actual cutoff.
+    if score.threshold_percent and .8 <= chance / score.threshold_percent <= 1.2:
+        return CAUTION_COLOR
+    return CONTINUE_COLOR if chance >= score.threshold_percent else STOP_COLOR
+
+
+def final_summary(score):
+    delta = round(score.current_score - score.target, 2)
+    result = f"达标 · 超出 {delta:.2f} 分" if delta > 0 else (
+        f"未达标 · 还差 {-delta:.2f} 分" if delta < 0 else "刚好达标")
+    crit = "双暴" if score.double_crit_probability == 1 else "无双暴"
+    return f"{result} · {crit}"
 
 
 def score_grade(points, limits=DEFAULT_LIMITS):
@@ -142,16 +174,84 @@ class ScoreOverlay:
         self.drawn = None
         self.positioned = None
         self.text_font = None
+        self.fade_key = None
+        self.fade_start = None
+        self.opacity = 1.0
+        self.tuning_base = None
+        self.gain = ""
+        self.gain_until = 0.0
+
+    def _upgrade_feedback(self, game, echo, score, template):
+        if (not echo or not score or not echo.anchors or echo.anchors[0].left >= .5
+                or not echo.title or not echo.title.text or echo.comparison_left or echo.comparison_pending):
+            self.tuning_base = None
+            self.gain = ""
+            return ""
+        identity = (game, template, echo.title.text, echo.cost, tuple(row.stat_name for row in echo.main_rows))
+        rows = tuple((row.stat_name, row.value) for row in echo.sub_rows)
+        if self.tuning_base and self.tuning_base[0] != identity:
+            self.tuning_base = None
+        if echo.review:
+            self.gain = ""
+            return ""
+        if self.tuning_base != (identity, rows):
+            self.gain = ""
+            if self.tuning_base:
+                old = self.tuning_base[1]
+                if len(rows) > len(old) and rows[:len(old)] == old:
+                    # Count only newly unlocked rows, even for a multi-level upgrade.
+                    points = sum(score.row_scores[len(echo.main_rows) + len(old):])
+                    self.gain = f"本次 +{points:.2f} 分"
+                    self.gain_until = monotonic() + GAIN_SECONDS
+            self.tuning_base = identity, rows
+        if self.gain and monotonic() >= self.gain_until:
+            self.gain = ""
+        return self.gain
+
+    def _set_opacity(self, value):
+        if self.opacity != value:
+            self.window.attributes("-alpha", value)
+            self.opacity = value
+
+    def _advance_fade(self):
+        if self.fade_start is None:
+            return
+        elapsed = monotonic() - self.fade_start
+        if elapsed > 0:
+            # Reuse the UI polling clock, without repainting the canvas.
+            self._set_opacity(round(1 - .18 * min(elapsed / .5, 1), 2))
+            if elapsed >= .5:
+                self.fade_start = None
+
+    def _track_score(self, echo, score, context):
+        key = None
+        if echo and score and not echo.review and not echo.comparison_pending:
+            left = echo.comparison_left
+            if not left or not left.review:
+                # Ignore OCR coordinate jitter and the delayed next-roll hint.
+                key = (echo.cost, echo.main_rows, echo.sub_rows, score, context,
+                       (left.cost, left.main_rows, left.sub_rows) if left else None)
+        if self.fade_key != key:
+            self.fade_key = key
+            self.fade_start = monotonic() + 3 if key else None
+            self._set_opacity(1.0)
+        else:
+            self._advance_fade()
 
     def show(self, game, echo=None, score=None, template=None, *, status=None, pulls=None,
-             mode="详细", limits=DEFAULT_LIMITS, left_score=None):
-        state = (game, echo, score, template, status, pulls, mode, limits, left_score)
+             mode="详细", limits=DEFAULT_LIMITS, left_score=None, pinned_score=None, roll_hint=""):
+        gain = self._upgrade_feedback(game, echo, score, template)
+        state = (game, echo, score, template, status, pulls, mode, limits, left_score, pinned_score,
+                 gain or roll_hint)
         if self.drawn == state:
+            self._advance_fade()
             return
         if status is None and pulls is None and (echo is None or not echo.anchors):
             self.hide()
             return
 
+        self._track_score(echo, score if status is None and pulls is None else None,
+                          (game, template, mode, limits, left_score, pinned_score))
         left, top, right, bottom = game.bounds
         width, height = right - left, bottom - top
         if pulls is not None:
@@ -160,7 +260,8 @@ class ScoreOverlay:
             paint_pull_table(self.canvas, (width - table_width) // 2, round(height * .095),
                              table_width, pulls, compact=True)
         else:
-            self._paint(width, height, echo, score, template, status, mode, limits, left_score)
+            self._paint(width, height, echo, score, template, status, mode, limits, left_score, pinned_score,
+                        roll_hint, gain)
         if self.drawn is None:
             self.window.deiconify()
         # SetWindowPos accepts absolute positions on displays with negative
@@ -174,39 +275,71 @@ class ScoreOverlay:
         else:
             self.window.withdraw()
             self.drawn = None
+            self._track_score(None, None, None)
 
     def hide(self):
+        self.tuning_base = None
+        self.gain = ""
+        self._track_score(None, None, None)
         if self.drawn is not None:
             self.window.withdraw()
             self.drawn = None
 
-    def _paint(self, width, height, echo, score, template, status=None, mode="详细", limits=DEFAULT_LIMITS, left_score=None):
+    def _paint(self, width, height, echo, score, template, status=None, mode="详细", limits=DEFAULT_LIMITS, left_score=None,
+               pinned_score=None, roll_hint="", gain=""):
         self.canvas.delete("all")
         size = max(12, min(24, round(height * 0.019)))
         self.text_font = font.Font(root=self.canvas, family=FONT, size=-size, weight="bold")
         padding = max(4, round(size * 0.33))
         line_height = self.text_font.metrics("linespace")
+        # A transition notice may be drawn before the first stat anchors arrive.
+        beside_list = status is not None or bool(echo.anchors and echo.anchors[0].left < .5)
         if status is not None:
             summary = [(line, MAIN_COLOR if index == 0 else WHITE)
                        for index, line in enumerate(status.splitlines())]
-            self._paint_summary(width, height, summary, line_height, padding)
+            self._paint_summary(width, height, summary, padding, beside_list)
             return
-        if left_score is not None and echo.comparison_left is not None:
+        if left_score is not None and (echo.comparison_left is not None or score is None):
             self._paint_comparison(width, height, echo, score, left_score, template, mode, limits)
             return
         grade, grade_color = score_grade(score.current_score, limits)
         current = f"{score.current_score:.2f} 分 · {grade}"
+        review = echo.review if isinstance(echo.review, str) else ""
+        if review:
+            current += f" · 暂估{review}"
+        pinned = []
+        if pinned_score is not None:
+            delta = difference(score.current_score, pinned_score.current_score)
+            color = "#65ED96" if delta.startswith("+") else "#FF7272" if delta.startswith("-") else WHITE
+            pinned.append((f"较固定 {delta} 分", color))
+        if echo.comparison_pending is True:
+            self._paint_summary(width, height, [(current, grade_color), ("左侧暂未识别", WHITE)],
+                                padding, beside_list)
+            return
+        done = not review and len(echo.sub_rows) == 5
+        summary = []
+        if not review and mode != "极简":
+            if done:
+                summary.append((final_summary(score), advice_color(score)))
+            else:
+                summary.append((score.advice, advice_color(score)))
+                summary.append((f"≥ {score.target:g} 分 · 达标率 {format_target_probability(score.target_probability)}", WHITE))
+            if gain:
+                summary.append((gain, HIGH_TIER_COLOR))
+            elif roll_hint and not done:
+                hint = roll_hint.partition(" · 达标率 ")[0].replace("下条若出", "下条最好", 1)
+                summary.append((hint, TIER_COLOR))
+            if not done:
+                if mode == "详细":
+                    summary.append((f"双暴概率 {score.double_crit_probability:.2%}", HIGH_TIER_COLOR))
+                summary.append((f"理论最高分 {score.potential_score:.2f}  "
+                                f"概率 {format_probability(score.potential_score_probability)}", POTENTIAL_COLOR))
+        summary.extend(pinned)
         if mode != "详细":
-            if {"暴击", "暴击伤害"} <= {row.stat_name for row in echo.sub_rows}:
+            if not done and {"暴击", "暴击伤害"} <= {row.stat_name for row in echo.sub_rows}:
                 current += " · 双暴"
-            summary = [(current, grade_color)]
-            if mode == "标准":
-                summary.extend([
-                    (f"理论最高 {score.potential_score:.2f}", MAIN_COLOR),
-                    (f"≥ {score.target:g} 分 {format_probability(score.target_probability)}", WHITE),
-                    (score.advice, MAIN_COLOR),
-                ])
-            self._paint_summary(width, height, summary, line_height, padding)
+            summary.insert(1 if mode == "标准" and not review else 0, (current, grade_color))
+            self._paint_summary(width, height, summary, padding, beside_list)
             return
 
         badge_half = (line_height + 2) // 2
@@ -243,16 +376,13 @@ class ScoreOverlay:
                 self.canvas.create_text(badge_right - badge_width + padding, y, text=f"{rank}档",
                                         anchor="w", fill=color, font=self.text_font)
 
-        summary = (
-            (f"理论最高 {score.potential_score:.2f}", MAIN_COLOR),
-            (f"双暴概率 {score.double_crit_probability:.2%}", HIGH_TIER_COLOR),
-            (f"理论最高分概率 {format_probability(score.potential_score_probability)}", HIGH_TIER_COLOR),
-            (f"≥ {score.target:g} 分 {format_probability(score.target_probability)}"
-             f" · 期望 {score.expected_score:.2f}", WHITE),
-            (score.advice, MAIN_COLOR),
-            (template, WHITE),
-        )
-        self._paint_summary(width, height, summary, line_height, padding)
+        if review:
+            self._paint_summary(width, height, [(f"暂估 · {review}", HIGH_TIER_COLOR), *pinned],
+                                padding, beside_list)
+            return
+        name = template.removesuffix("（用户指定）").removesuffix("（自动匹配）").removesuffix("（沿用上次）")
+        summary.append((f"{name}评分", TEMPLATE_COLOR))
+        self._paint_summary(width, height, summary, padding, beside_list)
 
     def _paint_comparison(self, width, height, echo, score, left_score, template, mode, limits):
         layout = min(width, height * 16 / 9)
@@ -272,33 +402,38 @@ class ScoreOverlay:
                                     fill=background, width=0)
             canvas.create_text(x, y, text=text, fill=color, font=face)
 
-        caption = template.split("（")[0]
+        caption = template.removesuffix("（自动匹配）").removesuffix("（用户指定）")
         center = (left_edge + right_edge) // 2
         if score is None:
             badge(center, header_y, caption, MAIN_COLOR, self.text_font, 6)
         else:
             delta = round(score.current_score - left_score.current_score, 2)
-            difference = f"{delta:+.2f}" if delta else "0.00"
+            label = difference(score.current_score, left_score.current_score)
+            if echo.review or echo.comparison_left.review:
+                label = "暂估 " + label
             color = "#65ED96" if delta > 0 else "#FF7272" if delta < 0 else "#FFFFFF"
             name_width = self.text_font.measure(caption)
-            diff_width = self.text_font.measure(difference)
+            diff_width = self.text_font.measure(label)
             badge(center - diff_width // 2 - 6, header_y, caption, MAIN_COLOR, self.text_font, 6)
-            badge(center + name_width // 2 + 6, header_y, difference, color, self.text_font, 6)
-        panels = ((echo.comparison_left, left_score, left_edge, -1), (echo, score, right_edge, 1))
+            badge(center + name_width // 2 + 6, header_y, label, color, self.text_font, 6)
+        panels = ((echo.comparison_left or echo, left_score, left_edge, -1), (echo, score, right_edge, 1))
         if score is None:
             panels = panels[:1]
-        for _, result, edge, direction in panels:
+        for item, result, edge, direction in panels:
             grade, color = score_grade(result.current_score, limits)
             total = f"{result.current_score:.2f} 分 · {grade}"
             x = edge + direction * (round(layout * .017) - self.text_font.measure(total) // 2)
             badge(x, header_y, total, color, self.text_font, 5)
+            if item.review:
+                badge(x, header_y - self.text_font.metrics("linespace") - 5,
+                      item.review, HIGH_TIER_COLOR, self.text_font, 4)
         if mode == "极简":
             return
 
         # Use equal widths on both sides. Reserve a compact rank chip only
         # when detailed mode actually has substats to display.
         available = width - right_edge - margin
-        detailed = mode == "详细" and (echo.sub_rows or echo.comparison_left.sub_rows)
+        detailed = mode == "详细" and any(item.sub_rows for item, *_ in panels)
         points = [f"{v:.2f}" for _, result, _, _ in panels for v in result.row_scores]
         for size in range(min(24, max(8, round(layout * .01))), 5, -1):
             face = font.Font(root=canvas, family=FONT, size=-size, weight="bold")
@@ -321,13 +456,39 @@ class ScoreOverlay:
                     rank_x = edge + direction * (column + rank_width // 2)
                     badge(rank_x, y, str(rank), BACKGROUND, rank_face, 2, color)
 
-    def _paint_summary(self, width, height, summary, line_height, padding):
-        summary_width = max(self.text_font.measure(text) for text, _ in summary) + padding * 4
+    def _paint_summary(self, width, height, summary, padding, beside_list):
         center = width // 2
+        inset = padding * 2
+        if beside_list:
+            # At 1600x900 the stats end at x=558 and materials begin at x=853.
+            # Keep both edges clear even as the probability or template changes.
+            center = round(width * .44)
+            inset = padding
+            available = 2 * (round(width * .525) - center) - 2 * inset
+        # Fit each line independently. A long template or tied prediction
+        # must not force the score and probability into the smallest font.
+        size = abs(self.text_font.cget("size"))
+        self.summary_fonts = {size: self.text_font}
+        lines = []
+        for text, color in summary:
+            face = self.text_font
+            reduction = 2 if color == TEMPLATE_COLOR else 1 if color == POTENTIAL_COLOR else 0
+            line_size = size
+            while line_size > 5 and (line_size > size - reduction or
+                                     (beside_list and face.measure(text) > available)):
+                line_size -= 1
+                if line_size not in self.summary_fonts:
+                    smaller = self.text_font.copy()
+                    smaller.configure(size=-line_size)
+                    self.summary_fonts[line_size] = smaller
+                face = self.summary_fonts[line_size]
+            lines.append((text, color, face))
+        line_height = self.text_font.metrics("linespace")
+        summary_width = max(line_font.measure(text) for text, _, line_font in lines) + 2 * inset
         top = round(height * 0.095)
         self.canvas.create_rectangle(center - summary_width // 2, top,
                                      center + summary_width // 2, top + line_height * len(summary) + padding * 2,
                                      fill=BACKGROUND, width=0)
-        for index, (text, color) in enumerate(summary):
-            self.canvas.create_text(center, top + padding + line_height * index, text=text,
-                                    anchor="n", fill=color, font=self.text_font)
+        for index, (text, color, line_font) in enumerate(lines):
+            self.canvas.create_text(center, top + padding + line_height * (index + .5), text=text,
+                                    anchor="center", fill=color, font=line_font)

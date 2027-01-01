@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageEnhance
 
 from wuwa_score.scanner import ANALYZING_ECHO, GpuStatus, PARTIAL_ECHO, scan_live
 from wuwa_score.capture import GameWindow
-from wuwa_score.ocr import echo_panel_changed, echo_panel_signature
+from wuwa_score.ocr import comparison_icons_visible, echo_panel_changed, echo_panel_signature, material_preview
 from wuwa_score.recognition import Echo, StatAnchor, StatRow
 
 
@@ -30,6 +30,15 @@ def sample(value, *, card=None):
 
 
 class TestLiveEcho(unittest.TestCase):
+    def test_retry_delay_resets_after_a_long_running_session(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, False, False, True]
+        with (patch("wuwa_score.scanner._scan_session", side_effect=RuntimeError),
+              patch("wuwa_score.scanner.time.perf_counter", side_effect=[0, 1, 2, 3, 5, 65]),
+              self.assertLogs(level="ERROR")):
+            scan_live(queue.SimpleQueue(), stop)
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [1, 2, 1])
+
     def test_recovers_from_load_and_cpu_inference_failures(self):
         frames = [sample(10)[0]] * 5
         stop = Mock(is_set=lambda: not frames)
@@ -54,6 +63,30 @@ class TestLiveEcho(unittest.TestCase):
         ImageDraw.Draw(decorated).rectangle((1180, 196, 1274, 216), fill="#7ce5d4")
         self.assertFalse(echo_panel_changed(before, echo_panel_signature(decorated, echo)))
         self.assertTrue(echo_panel_changed(before, echo_panel_signature(second, echo)))
+
+    def test_moving_model_does_not_open_comparison_or_discard_right_panel(self):
+        first, echo = sample(10, card=170)
+        frames = []
+        for offset in (0, 1, 3, 6, 1, 0, -5, -3):
+            frame = first.copy()
+            draw = ImageDraw.Draw(frame)
+            # Pale stone passes through both comparison icon boxes and the
+            # space between them, with a moving bright edge on its right.
+            draw.rectangle((940 + offset, 186, 1000 + offset, 265), fill="#cac6bd")
+            draw.rectangle((995 + offset, 186, 1000 + offset, 265), fill="white")
+            self.assertFalse(comparison_icons_visible(frame))
+            self.assertFalse(echo_panel_changed(echo_panel_signature(first, echo),
+                                                echo_panel_signature(frame, echo)))
+            frames.append(frame)
+        updates = queue.SimpleQueue()
+        reader = Mock(equipped_names=())
+        reader.read.return_value = echo
+        with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+            scan_live(updates, Mock(is_set=lambda: not frames), capture=lambda: (frames.pop(0), GAME))
+        events = [updates.get() for _ in range(updates.qsize())]
+        reader.read.assert_called_once()
+        self.assertEqual(events[-1].echo, echo)
+        self.assertFalse(any(event.analyzing for event in events))
 
     def test_bright_motion_between_columns_does_not_invalidate_the_panel(self):
         first, echo = sample(10, card=170)
@@ -123,6 +156,83 @@ class TestLiveEcho(unittest.TestCase):
         self.assertEqual(seen[3].echo.equipped_names, names)
         self.assertTrue(updates.empty())
 
+    @staticmethod
+    def tuning_frames():
+        base = Image.new("RGB", GAME.bounds[2:], "#202838")
+        draw = ImageDraw.Draw(base)
+        draw.rectangle((175, 125, 260, 148), fill="#f6df83")
+        draw.rectangle((176, 170, 195, 180), fill="white")
+        for y in (228, 264):
+            draw.rectangle((214, y - 7, 248, y + 7), fill="#cccccc")
+            draw.rectangle((503, y - 7, 540, y + 7), fill="#cccccc")
+        # When selecting XP, the locked +5 row lights up without changing glyphs.
+        draw.rectangle((214, 291, 239, 305), fill="#777777")
+        echo = Echo(3, (StatRow("攻击%", 6, "6%"), StatRow("攻击", 20, "20")), (),
+                    anchors=(StatAnchor(.13, .253, .16, .34), StatAnchor(.13, .293, .16, .34)))
+        tooltip = base.copy()
+        ImageDraw.Draw(tooltip).rectangle((318, 171, 775, 839), fill="#161819")
+        hover = Image.blend(base, tooltip, .25)
+        preview = base.copy()
+        draw = ImageDraw.Draw(preview)
+        draw.rectangle((214, 291, 239, 305), fill="#dddddd")
+        draw.rectangle((237, 170, 274, 185), fill="#f6df83")
+        draw.rectangle((380, 215, 548, 276), fill="#ffe59c")
+        return echo, base, tooltip, hover, preview
+
+    def test_material_preview_does_not_starve_a_pending_review(self):
+        from wuwa_score.review import CHECKING, UNCERTAIN, cell_image, review_cells
+
+        echo, base, tooltip, _, preview = self.tuning_frames()
+        echo = replace(echo, confidences=(.99, .75))
+        for initial, overlay, answer, final, attempts in (
+            (base, tooltip, "20", "", 1),
+            (preview, preview, "20", "", 1),
+            (base, preview, "?", UNCERTAIN, 2),
+        ):
+            with self.subTest(initial_preview=initial is preview, final=final):
+                frames = [initial, initial] + [overlay] * 12
+                reader = Mock(equipped_names=(), panel_seen=True, roster_seen=False)
+                reader.read.return_value = echo
+                recognize = reader.model.text_recognizer
+                recognize.return_value = [("攻击", .99), (answer, .99)]
+                updates = queue.SimpleQueue()
+                with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+                    scan_live(updates, Mock(is_set=lambda: not frames), capture=lambda: (frames.pop(0), GAME))
+                events = [updates.get() for _ in range(updates.qsize())]
+                self.assertEqual([event.echo.review for event in events if event.echo], [CHECKING, final])
+                reader.read.assert_called_once()
+                self.assertEqual(recognize.call_count, attempts)
+                expected = cell_image(review_cells(initial, echo.anchors[1])[1])
+                self.assertTrue((recognize.call_args_list[0].args[0][1] == expected).all())
+
+    def test_material_hover_fill_and_removal_reuse_confirmed_tuning_score(self):
+        echo, base, tooltip, hover, preview = self.tuning_frames()
+        for size in ((1280, 720), (1600, 900), (1920, 1080)):
+            before = echo_panel_signature(base.resize(size), echo)
+            self.assertTrue(material_preview(before, echo_panel_signature(preview.resize(size), echo)))
+            for region in ((175, 125, 260, 148), (176, 170, 195, 180), (214, 221, 248, 235)):
+                changed = preview.copy()
+                ImageDraw.Draw(changed).rectangle(region, fill="#202838")
+                self.assertFalse(material_preview(before, echo_panel_signature(changed.resize(size), echo)))
+        upgraded = preview.copy()
+        draw = ImageDraw.Draw(upgraded)
+        draw.rectangle((210, 291, 272, 308), fill="white")
+        draw.rectangle((505, 291, 543, 308), fill="white")
+        result = replace(echo, sub_rows=(StatRow("暴击", 7.5, "7.5%"),),
+                         anchors=(*echo.anchors, StatAnchor(.13, .333, .17, .34)))
+        for latest in (base, hover):
+            with self.subTest(tooltip_during_ocr=latest is hover):
+                frames = [base, base, latest, hover] + [tooltip] * 10 + [preview, hover, base] * 3 + [upgraded] * 4
+                reader = Mock(equipped_names=(), panel_seen=True, roster_seen=False)
+                reader.read.side_effect = lambda frame, **kw: result if frame is upgraded else echo
+                updates = queue.SimpleQueue()
+                with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+                    scan_live(updates, Mock(is_set=lambda: not frames), capture=lambda: (frames.pop(0), GAME))
+                events = [updates.get() for _ in range(updates.qsize())]
+                self.assertEqual([event.echo for event in events if event.echo], [echo, result])
+                self.assertFalse(any(event.analyzing or event.clear for event in events))
+                self.assertEqual([call.args[0] for call in reader.read.call_args_list], [base, upgraded, upgraded])
+
     def test_one_bad_read_keeps_score_and_a_changed_value_requires_confirmation(self):
         first, original = sample(10, card=170)
         second, changed = sample(14, card=170)
@@ -155,6 +265,22 @@ class TestLiveEcho(unittest.TestCase):
         self.assertEqual(updates.get_nowait().echo, echo)
         self.assertTrue(updates.empty())
 
+    def test_persistent_lost_row_cannot_be_republished_as_an_extra_free_slot(self):
+        frame, base = sample(10, card=170)
+        complete = replace(base, sub_rows=(StatRow("暴击", 7.5, "7.5%"),),
+                           anchors=base.anchors + (StatAnchor(.8, .30),), stat_end=.35)
+        truncated = replace(base, stat_end=.35)
+        covered, _ = sample(14, card=170)
+        frames = [frame] * 3 + [covered] * 8 + [frame] * 2
+        updates = queue.SimpleQueue()
+        reader = Mock(equipped_names=(), panel_seen=True)
+        reader.read.side_effect = [complete] + [truncated] * 8 + [complete]
+        with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+            scan_live(updates, Mock(is_set=lambda: not frames), capture=lambda: (frames.pop(0), GAME))
+        events = [updates.get_nowait() for _ in range(updates.qsize())]
+        self.assertEqual([event.echo for event in events if event.echo], [complete, complete])
+        self.assertEqual(events[2].status, PARTIAL_ECHO)
+
     def test_visible_panel_with_missing_rows_reports_partial_then_recovers(self):
         frame, echo = sample(10, card=170)
         covered, _ = sample(14, card=170)
@@ -169,6 +295,57 @@ class TestLiveEcho(unittest.TestCase):
         self.assertEqual(events[2].status, PARTIAL_ECHO)
         self.assertTrue(events[2].clear and events[2].analyzing)
         self.assertEqual(events[3].echo, echo)
+
+    @patch("wuwa_score.scanner.BURST_ENABLED", True)
+    def test_startup_on_empty_selection_does_not_warm_detector_on_inventory(self):
+        frame, echo = sample(10, card=170)
+        transition = frame.copy()
+        ImageDraw.Draw(transition).rectangle((1250, 165, 1599, 290), fill="black")
+        frames = [transition] * 5 + [frame] * 2
+        reader = Mock(equipped_names=())
+        reader.read.return_value = echo
+        stop = Mock(is_set=lambda: not frames)
+        updates = queue.SimpleQueue()
+        with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+            scan_live(updates, stop, capture=lambda: (frames.pop(0), GAME))
+        reader.read.assert_called_once_with(frame, prefer_tuning=False, reference=None)
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list][:4], [.016] * 4)
+
+    @patch("wuwa_score.scanner.BURST_ENABLED", True)
+    def test_switch_clears_before_blank_frames_and_returns_to_idle(self):
+        first, old = sample(10, card=170)
+        new, changed = sample(14, card=400)
+        hidden = new.copy()
+        ImageDraw.Draw(hidden).rectangle((1250, 170, 1599, 290), fill="#202838")
+        frames = [first] * 3 + [hidden] * 4 + [new] * 48
+        updates = queue.SimpleQueue()
+        stop = Mock(is_set=lambda: not frames)
+        reader = Mock(equipped_names=())
+        reader.read.side_effect = [old, changed]
+        with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+            scan_live(updates, stop, capture=lambda: (frames.pop(0), GAME))
+        events = [updates.get() for _ in range(updates.qsize())]
+        self.assertEqual([call.args[0] for call in reader.read.call_args_list], [first, new])
+        self.assertEqual(events[-3].echo, old)
+        self.assertTrue(events[-2].clear and events[-2].analyzing)
+        self.assertEqual(events[-1].echo, changed)
+        waits = [call.args[0] for call in stop.wait.call_args_list]
+        self.assertIn(.016, waits)
+        self.assertIn(.032, waits)
+        self.assertEqual(waits[-1], .15)
+
+    @patch("wuwa_score.scanner.BURST_ENABLED", True)
+    def test_blank_wait_is_bounded_even_if_the_value_column_never_lights_up(self):
+        first, old = sample(10, card=170)
+        hidden, _ = sample(14, card=400)
+        ImageDraw.Draw(hidden).rectangle((1250, 170, 1599, 290), fill="black")
+        frames = [first] * 3 + [hidden] * 7
+        reader = Mock(equipped_names=())
+        reader.read.side_effect = [old, None]
+        with patch("wuwa_score.ocr.EchoReader", return_value=reader):
+            scan_live(queue.SimpleQueue(), Mock(is_set=lambda: not frames),
+                      capture=lambda: (frames.pop(0), GAME))
+        self.assertEqual(reader.read.call_count, 2)
 
     def test_idle_intervals_reset_on_motion_and_focus_change(self):
         frame, echo = sample(10, card=170)

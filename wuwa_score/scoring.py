@@ -112,6 +112,7 @@ class EchoScoreResult:
     target_probability: float
     expected_score: float
     advice: str
+    threshold_percent: float = 0.0
 
 
 def _build_template_options(templates):
@@ -307,6 +308,13 @@ def _potential_score_probability(candidates, remaining_slots, score_substat):
     return math.prod(required) * tied_probability / math.comb(len(candidates), remaining_slots)
 
 
+def format_target_probability(probability):
+    # Match the precision of small adaptive cutoffs, including very rare goals.
+    if 0 < probability < .01:
+        return f"{probability * 100:.3g}%"
+    return format_probability(probability)
+
+
 def format_probability(probability):
     if 0 < probability < 0.00001:
         return "< 0.001%"
@@ -316,8 +324,8 @@ def format_probability(probability):
 
 
 @lru_cache(maxsize=128)
-def _remaining_distribution(options, slots):
-    """Mass by extra hundredths. Each unordered type subset contributes unit mass."""
+def _remaining_distribution(options, slots, required=frozenset()):
+    """Mass by extra hundredths. Excluded subsets stay in the denominator."""
     import numpy as np
 
     limit = sum(sorted((max(scores) for _, scores in options), reverse=True)[:slots])
@@ -327,40 +335,66 @@ def _remaining_distribution(options, slots):
         weights = _SUBSTAT_TIER_WEIGHTS[name]
         total = sum(weights)
         # Descending order prevents selecting this type twice.
+        # Zero-weight stats and truncated tiers often yield identical point values.
+        combined = Counter()
+        for points, weight in zip(scores, weights, strict=True):
+            combined[points] += weight
         for count in range(min(index + 1, slots), 0, -1):
-            for points, weight in zip(scores, weights, strict=True):
+            if name in required:
+                # Drop paths that skip this stat before adding the paths that take it.
+                mass[count].fill(0)
+            for points, weight in combined.items():
                 mass[count, points:] += mass[count - 1, :limit + 1 - points] * (weight / total)
+        if name in required:
+            mass[0, 0] = 0
     distribution = mass[slots] / math.comb(len(options), slots)
     return distribution, float(distribution @ np.arange(len(distribution))) / 100
 
 
-def _forecast(candidates, slots, score_substat, current, target, threshold):
-    if not slots:
-        reached = current >= target
-        return float(reached), current, "已调谐完 · " + ("达标" if reached else "未达标")
+# Retain promising paths even when the target is rare. See scripts/benchmark_tuning.py.
+AUTO_FACTOR = 0.2
 
+
+def _target_odds(names, slots, score_substat, needed):
     options = tuple(
         (name, tuple(round(score_substat(name, tier) * 100) for tier in SUBSTAT_TIERS[name]))
-        for _, name in candidates
+        for name in sorted(names)
     )
     mass, mean_gain = _remaining_distribution(options, slots)
-    needed = round(target * 100) - round(current * 100)
     chance = 1.0 if needed <= 0 else min(1.0, float(mass[needed:].sum()))
+    return chance, mean_gain
+
+
+def _forecast(candidates, slots, score_substat, current, target, threshold, main_score):
+    if not slots:
+        reached = current >= target
+        return float(reached), current, "已调谐完 · " + ("达标" if reached else "未达标"), threshold or 0.0
+
+    needed = round(target * 100) - round(current * 100)
+    chance, mean_gain = _target_odds((name for _, name in candidates), slots, score_substat, needed)
+    automatic = threshold is None
+    if automatic:
+        # Compare success per remaining roll to a fresh echo with the same mains.
+        fresh = chance
+        if slots < 5 and chance and needed > 0:
+            fresh, _ = _target_odds(SUBSTAT_TIERS, 5, score_substat,
+                                    round(target * 100) - round(main_score * 100))
+        threshold = fresh * 100 * AUTO_FACTOR * slots / 5 if needed > 0 else 0.0
     expected = round(current + mean_gain, 2)
     if needed <= 0:
         advice = "已达标 · 建议保留"
     elif not chance:
         advice = "建议停止 · 理论最高不足"
+    elif automatic:
+        advice = "建议继续" if chance * 100 >= threshold * (1 - 1e-12) else "建议停止"
     elif chance * 100 >= threshold - 1e-12:
         advice = f"建议继续 · 达标率 ≥ {threshold:g}%"
     else:
         advice = f"建议停止 · 达标率 < {threshold:g}%"
-    return chance, expected, advice
+    return chance, expected, advice, threshold
 
 
-def calculate_echo_score(template_name, cost, main_rows, sub_rows, *, target=40, threshold=20):
-    """Score OCR rows using XW-UID's per-entry truncation and 50-point scale."""
-    template = _selected_template(template_name)
+def _score_rows(template, cost, main_rows, sub_rows):
     try:
         maximum = float(template["score_max"][(1, 3, 4).index(int(cost))])
     except (KeyError, ValueError, IndexError, TypeError):
@@ -379,6 +413,137 @@ def calculate_echo_score(template_name, cost, main_rows, sub_rows, *, target=40,
     )
     sub_scores = tuple(score_substat(row.stat_name, row.value) for row in sub_rows)
     row_scores = main_scores + sub_scores
+    return row_scores, score_substat
+
+
+@dataclass(frozen=True)
+class ScorePreview:
+    current_score: float
+    row_scores: tuple[float, ...]
+
+
+def preview_score(template_name, echo):
+    """Never calculate a forecast for a provisional set of stats."""
+    result = _score_rows(_selected_template(template_name), echo.cost, echo.main_rows, echo.sub_rows)
+    if result is None:
+        return None
+    return ScorePreview(round(sum(result[0]), 2), result[0])
+
+
+def current_points(template_name, echo):
+    result = _score_rows(_selected_template(template_name), echo.cost, echo.main_rows, echo.sub_rows)
+    return round(sum(result[0]), 2) if result is not None else None
+
+
+def rank_templates(echo):
+    """Best current score per role ID, without computing forecasts."""
+    best = {}
+    for label, (role, _, template) in _catalog.options.items():
+        if role == "default":
+            continue
+        result = _score_rows(template, echo.cost, echo.main_rows, echo.sub_rows)
+        if result is None:
+            continue
+        points = round(sum(result[0]), 2)
+        if role not in best or points > best[role][1]:
+            best[role] = (label, points)
+    return sorted(best.values(), key=lambda item: (-item[1], item[0]))
+
+
+@dataclass(frozen=True)
+class NextRoll:
+    name: str
+    minimum: float
+    maximum: float
+    mean: float
+    positive_probability: float
+    target_probability: float
+
+
+def _roll_options(echo, score):
+    existing = {row.stat_name for row in echo.sub_rows}
+    return tuple((name, tuple(round(score(name, tier) * 100) for tier in tiers))
+                 for name, tiers in SUBSTAT_TIERS.items() if name not in existing)
+
+
+def double_crit_target_probability(template_name, echo, target):
+    """Joint probability, since rolling crit changes the score distribution."""
+    slots = 5 - len(echo.sub_rows)
+    required = frozenset(("暴击", "暴击伤害")).difference(row.stat_name for row in echo.sub_rows)
+    if slots < len(required):
+        return 0.0
+    result = _score_rows(_selected_template(template_name), echo.cost, echo.main_rows, echo.sub_rows)
+    if result is None:
+        return 0.0
+    points, score = result
+    needed = round(target * 100) - round(sum(points) * 100)
+    if not slots:
+        return float(needed <= 0)
+    if needed <= 0:
+        return _double_crit_probability({row.stat_name for row in echo.sub_rows}, slots)
+    mass, _ = _remaining_distribution(_roll_options(echo, score), slots, required)
+    return min(1.0, float(mass[needed:].sum()))
+
+
+def next_rolls(template_name, echo, target):
+    """Conditional final success by next stat, averaging over its possible tiers."""
+    slots = 5 - len(echo.sub_rows)
+    if slots <= 0:
+        return []
+    result = _score_rows(_selected_template(template_name), echo.cost, echo.main_rows, echo.sub_rows)
+    if result is None:
+        return []
+    points, score = result
+    needed = round(target * 100) - round(sum(points) * 100)
+    options = _roll_options(echo, score)
+    rolls = []
+    for index, (name, scores) in enumerate(options):
+        weights = _SUBSTAT_TIER_WEIGHTS[name]
+        total = sum(weights)
+        mean = sum(n * w for n, w in zip(scores, weights)) / total / 100
+        positive = sum(w for n, w in zip(scores, weights) if n > 0) / total
+        if slots == 1:
+            chance = sum(w for n, w in zip(scores, weights) if n >= needed) / total
+        elif needed <= min(scores):
+            chance = 1.0
+        else:
+            rest = options[:index] + options[index + 1:]
+            mass, _ = _remaining_distribution(rest, slots - 1)
+            chance = sum(w * float(mass[max(0, needed - n):].sum())
+                         for n, w in zip(scores, weights)) / total
+        rolls.append(NextRoll(name, min(scores) / 100, max(scores) / 100, mean,
+                              positive, min(chance, 1.0)))
+    return sorted(rolls, key=lambda roll: (-roll.mean, roll.name))
+
+
+def next_roll_hint(template_name, echo, score):
+    """Show one best conditional outcome, breaking ties by mean score gain."""
+    if echo.review or len(echo.sub_rows) >= 5:
+        return ""
+    rolls = next_rolls(template_name, echo, score.target)
+    if not rolls:
+        return ""
+    best = max(rolls, key=lambda roll: (round(roll.target_probability, 14), roll.mean))
+    if not best.maximum:
+        return "下一条无可加分词条"
+    name = best.name
+    if name in ("暴击", "暴击伤害") and any(
+            roll.name in ("暴击", "暴击伤害") and roll.name != name
+            and math.isclose(roll.mean, best.mean)
+            and math.isclose(roll.target_probability, best.target_probability) for roll in rolls):
+        name = "暴击或暴伤"
+    hint = f"下条若出{name} · 平均 +{best.mean:.2f} 分"
+    if 0 < score.target_probability < 1:
+        hint += f" · 达标率 {format_target_probability(best.target_probability)}"
+    return hint
+
+
+def calculate_echo_score(template_name, cost, main_rows, sub_rows, *, target=40, threshold=None):
+    """Score OCR rows using XW-UID's per-entry truncation and 50-point scale."""
+    result = _score_rows(_selected_template(template_name), cost, main_rows, sub_rows)
+    if result is None:
+        return None
+    row_scores, score_substat = result
     existing_substats = {row.stat_name for row in sub_rows}
     remaining_slots = max(0, 5 - len(sub_rows))
     candidates = sorted(
@@ -391,9 +556,12 @@ def calculate_echo_score(template_name, cost, main_rows, sub_rows, *, target=40,
         2,
     )
     current = round(sum(row_scores), 2)
-    chance, expected, advice = _forecast(candidates, remaining_slots, score_substat, current, target, threshold)
+    chance, expected, advice, cutoff = _forecast(
+        candidates, remaining_slots, score_substat, current, target, threshold,
+        sum(row_scores[:len(main_rows)]),
+    )
     return EchoScoreResult(
-        target=target, target_probability=chance, expected_score=expected, advice=advice,
+        target=target, threshold_percent=cutoff, target_probability=chance, expected_score=expected, advice=advice,
         cost=cost,
         row_scores=row_scores,
         current_score=current,

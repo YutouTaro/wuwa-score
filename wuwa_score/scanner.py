@@ -1,13 +1,17 @@
 """Background game capture, OCR recovery and live recognition state."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from itertools import count
 import logging
+import os
 import time
 from pathlib import Path
 
 from .capture import GameWindow, capture_game
 from .convene import ConveneReader, Pulls
 from .recognition import Echo
+from .review import CHECKING, Review, provisional, review_status
+from .timing import timings
 
 PULL_BALANCES = Path(__file__).resolve().parents[1] / "cache" / "convene-balances.json"
 ANALYZING_ECHO = "正在分析新声骸…"
@@ -17,6 +21,7 @@ WATCH_INTERVAL = 0.15
 SEARCH_INTERVAL = 0.5
 BACKGROUND_INTERVAL = 0.9
 OCCLUSION_GRACE_FRAMES = 5
+BURST_ENABLED = os.environ.get("WUWA_OCR_BURST", "1") != "0"
 
 
 @dataclass(frozen=True)
@@ -27,13 +32,26 @@ class Update:
     game: GameWindow | None = None
     analyzing: bool = False
     keep_left: bool = False
+    left_only: Echo | None = None
     pulls: Pulls | None = None
+    sequence: int = field(default=0, compare=False)
+    started: float | None = field(default=None, compare=False)
+    queued: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
 class GpuStatus:
     available: bool
     active: bool = False
+
+
+def _detail_values_visible(image):
+    """A transition may expose the new selection before drawing the numbers."""
+    width, height = image.size
+    unit = min(width, height * 16 / 9)
+    band = image.crop((width - round(.10 * unit), round(.213 * height),
+                       width - round(.022 * unit), round(.28 * height)))
+    return band.convert("L").getextrema()[1] >= 145
 
 
 def _watch_interval(stable_since):
@@ -45,8 +63,15 @@ def _watch_interval(stable_since):
     return WATCH_INTERVAL
 
 
+def _status(echo):
+    state = review_status(echo)
+    if state:
+        return ("暂估 · " if echo.review else "左侧暂估 · ") + state
+    return "已识别右侧声骸，左侧暂未识别" if echo.comparison_pending else "已识别当前声骸"
+
+
 def _echo_values(echo):
-    return (echo.cost, echo.equipped_names, echo.context_role_id,
+    return (echo.cost, echo.equipped_names, echo.context_role_id, echo.comparison_pending,
             _echo_values(echo.comparison_left) if echo.comparison_left else None,
             tuple((row.stat_name, row.value) for row in echo.main_rows + echo.sub_rows))
 
@@ -66,18 +91,22 @@ def _missing_rows(candidate, reference):
 def scan_live(updates, stop, capture=capture_game, *, prefer_gpu=None):
     # Restart with fresh models and no stale signatures after a failed scan.
     delay = 1
+    sequence = count(1)
     while not stop.is_set():
+        started = time.perf_counter()
         try:
-            _scan_session(updates, stop, capture, prefer_gpu)
+            _scan_session(updates, stop, capture, prefer_gpu, sequence)
             return
         except Exception:
+            if time.perf_counter() - started >= 30:
+                delay = 1
             logging.exception("Live scan failed")
-            updates.put(Update(f"识别异常，{delay} 秒后自动重试", clear=True))
+            updates.put(Update(f"识别异常，{delay} 秒后自动重试", clear=True, sequence=next(sequence)))
             stop.wait(delay)
             delay = min(delay * 2, 8)
 
 
-def _scan_session(updates, stop, capture, prefer_gpu):
+def _scan_session(updates, stop, capture, prefer_gpu, sequence):
     reader = None
     cpu_model = None
     gpu_model = None
@@ -94,15 +123,22 @@ def _scan_session(updates, stop, capture, prefer_gpu):
     last_game = None
     convene = ConveneReader(PULL_BALANCES)
 
+    review = None
+    started = None
+    quick_probes = 0
+    blank_probes = 5 if BURST_ENABLED else 0
+
     def publish(update):
         nonlocal previous
         if update != previous:
-            updates.put(update)
+            updates.put(replace(update, sequence=next(sequence), started=started, queued=timings.start()))
             previous = update
 
     def take_frame():
         try:
+            tick = timings.start()
             frame = capture()
+            timings.end("capture", tick)
         except OSError:
             publish(Update("暂时无法截取画面，正在重试"))
             return None
@@ -111,10 +147,13 @@ def _scan_session(updates, stop, capture, prefer_gpu):
         return frame
 
     def start_switch(game, *, keep_left=False):
-        nonlocal scored, pending, missed, retry_transition
+        nonlocal scored, pending, missed, retry_transition, review, started, blank_probes
+        started = timings.start()
+        review = None
         scored = pending = None
         missed = 0
         retry_transition = True
+        blank_probes = 5 if BURST_ENABLED else 0
         publish(Update(ANALYZING_ECHO, clear=True, game=game, analyzing=True, keep_left=keep_left))
 
     if prefer_gpu is not None:
@@ -136,6 +175,8 @@ def _scan_session(updates, stop, capture, prefer_gpu):
                 gpu_available = requested = False
                 updates.put(GpuStatus(False))
         if requested != gpu_active:
+            if scored:
+                scored = pending = review = None
             previous_since = None
             gpu_active = requested
             if reader is not None:
@@ -145,7 +186,10 @@ def _scan_session(updates, stop, capture, prefer_gpu):
             updates.put(GpuStatus(True, active=gpu_active))
         frame = take_frame()
         if frame is None:
+            if review:
+                scored = review = None
             settling = None
+            quick_probes = 0
             convene.reset()
             retry_transition = False
             pending = None
@@ -156,7 +200,7 @@ def _scan_session(updates, stop, capture, prefer_gpu):
             if reader is None:
                 publish(Update("正在加载 OCR 模型…"))
                 from .ocr import (EchoReader, _selected_card, comparison_icons_visible, echo_identity_changed,
-                                  echo_panel_changed, echo_panel_signature)
+                                  echo_panel_changed, echo_panel_signature, material_preview)
                 reader = EchoReader(gpu_model) if gpu_active else EchoReader()
                 if not gpu_active:
                     cpu_model = reader.model
@@ -178,10 +222,20 @@ def _scan_session(updates, stop, capture, prefer_gpu):
                             settling = game, replace(selection, card=card)
                         stop.wait(CARD_SETTLE_INTERVAL)
                         continue
+            # At startup there is no prior signature to signal a switch.
+            # A selected card with blank values is often the transition frame:
+            # avoid warming the full detector on the inventory grid.
+            if scored is None and blank_probes and not prefer_tuning:
+                if not _detail_values_visible(image) and (retry_transition or _selected_card(image) is not None):
+                    blank_probes -= 1
+                    stop.wait(.016)
+                    continue
+                blank_probes = 0
             previous_bar = convene.stable
             pulls = convene.read(image, reader.model)
             if pulls is not None:
-                scored = pending = None
+                scored = pending = review = None
+                quick_probes = 0
                 missed = 0
                 retry_transition = prefer_tuning = False
                 reader.reset_resonator()
@@ -199,32 +253,81 @@ def _scan_session(updates, stop, capture, prefer_gpu):
                     # The selected card and right stats can stay identical across toggles.
                     # Clear old badges before reading the newly exposed value column.
                     if scored.echo.anchors[0].left > .5 and (
-                            comparison_icons_visible(image) != (scored.echo.comparison_left is not None)):
+                            comparison_icons_visible(image) != (scored.echo.comparison_left is not None
+                                                                or scored.echo.comparison_pending)):
                         start_switch(game)
-                        stop.wait(WATCH_INTERVAL)
+                        stop.wait(.016 if BURST_ENABLED else WATCH_INTERVAL)
                         continue
                     observed = echo_panel_signature(image, scored.echo)
+                    preview = prefer_tuning and material_preview(scored_signature, observed)
+                    if preview:
+                        pending = None
+                        missed = 0
+                        if review is None:
+                            publish(scored)
+                            stop.wait(WATCH_INTERVAL)
+                            continue
+                        # Finish the bounded review against the original cells.
+                        # Never let preview digits replace the clean reference.
+                        observed = scored_signature
                     if echo_identity_changed(scored_signature, observed):
-                        left = scored.echo.comparison_left
+                        count = observed.left_count
                         keep_left = False
-                        if left is not None:
-                            count = len(echo_panel_signature(image, left, secondary=True).stats)
+                        if count and count == scored_signature.left_count:
                             keep_left = not echo_panel_changed(
                                 replace(scored_signature, stats=scored_signature.stats[-count:]),
                                 replace(observed, stats=observed.stats[-count:]))
                         start_switch(game, keep_left=keep_left)
                         if observed.card is not None:
                             settling = game, observed
-                            stop.wait(CARD_SETTLE_INTERVAL)
+                            # If the selection moved before the numbers did, keep
+                            # the full settling delay to avoid publishing old stats.
+                            changed = echo_panel_changed(scored_signature, observed)
+                            stop.wait(.016 if BURST_ENABLED and changed else CARD_SETTLE_INTERVAL)
                             continue
                     elif pending is None and not missed and not echo_panel_changed(scored_signature, observed):
+                        if review is not None:
+                            tick = timings.start()
+                            candidate = review.step(None if preview else image, reader.model)
+                            timings.end("review", tick)
+                            latest = take_frame()
+                            if latest is None or latest[1] != game:
+                                scored = review = None
+                                continue
+                            check = echo_panel_signature(latest[0], scored.echo)
+                            if prefer_tuning and material_preview(observed, check):
+                                # The review used the clean frame, not the newly opened tooltip.
+                                check = observed
+                            if (echo_identity_changed(observed, check) or echo_panel_changed(observed, check)
+                                    or (scored.echo.anchors[0].left > .5 and
+                                        comparison_icons_visible(latest[0]) !=
+                                        (scored.echo.comparison_left is not None or scored.echo.comparison_pending))):
+                                start_switch(game)
+                                continue
+                            state = review_status(candidate)
+                            scored = replace(scored, echo=candidate, status=_status(candidate))
+                            if state != CHECKING:
+                                review = None
+                            publish(scored)
+                            stop.wait(.016 if review or quick_probes else WATCH_INTERVAL)
+                            continue
                         stable_since = previous_since if previous_since is not None else time.monotonic()
+                        started = None
                         publish(scored)
-                        stop.wait(_watch_interval(stable_since))
+                        if quick_probes:
+                            quick_probes -= 1
+                            stop.wait(.032 if quick_probes >= 8 else .070)
+                        else:
+                            stop.wait(_watch_interval(stable_since))
                         continue
+            review = None
             equipped_names = reader.equipped_names
             reference = scored.echo if scored is not None else None
+            tick = timings.start()
+            if not retry_transition and not pending:
+                started = tick
             echo = reader.read(image, prefer_tuning=prefer_tuning, reference=reference)
+            timings.end("read_gpu" if gpu_active else "read_cpu", tick)
             signature = echo_panel_signature(image, echo) if echo is not None else None
         except Exception:
             if gpu_active and reader is not None:
@@ -234,6 +337,8 @@ def _scan_session(updates, stop, capture, prefer_gpu):
                 if cpu_model is None:
                     cpu_model = EchoReader().model
                 reader.use_model(cpu_model)
+                if review:
+                    scored = pending = review = None
                 updates.put(GpuStatus(False))
                 continue
             raise
@@ -257,14 +362,31 @@ def _scan_session(updates, stop, capture, prefer_gpu):
                     reader.equipped_names = equipped_names
                     stop.wait(WATCH_INTERVAL)
                     continue
-                scored = None
+                # Hide the score but keep its row count while the panel is present.
+                # Otherwise the next truncated read can look like a new, valid Echo.
+                if reader.panel_seen is True:
+                    reader.equipped_names = equipped_names
+                else:
+                    scored = None
             if retry_transition:
                 # Keep the equipped character across a brief transition into tuning.
                 reader.equipped_names = equipped_names
                 retry_transition = False
-                stop.wait(WATCH_INTERVAL)
+                stop.wait(.03 if BURST_ENABLED else WATCH_INTERVAL)
                 continue
             if reader.panel_seen is True:
+                left = getattr(reader, "visible_left", None)
+                if isinstance(left, Echo) and not provisional(left).review:
+                    # The left column can be valid even before a right item was scored.
+                    latest = take_frame()
+                    if latest is None or latest[1] != game or not comparison_icons_visible(latest[0]):
+                        continue
+                    before = echo_panel_signature(image, left, secondary=True)
+                    after = echo_panel_signature(latest[0], left, secondary=True)
+                    if not echo_identity_changed(before, after) and not echo_panel_changed(before, after):
+                        publish(Update("右侧暂未识别", clear=True, game=game, analyzing=True, left_only=left))
+                        stop.wait(WATCH_INTERVAL)
+                        continue
                 publish(Update(PARTIAL_ECHO, clear=True, game=game, analyzing=True))
                 stop.wait(WATCH_INTERVAL)
                 continue
@@ -280,7 +402,12 @@ def _scan_session(updates, stop, capture, prefer_gpu):
             reader.reset_resonator()
             continue
         latest_signature = echo_panel_signature(latest[0], echo)
-        if echo_identity_changed(signature, latest_signature):
+        # A tooltip may open while reading the last unobscured frame.
+        if signature.tuning is not None and material_preview(signature, latest_signature):
+            latest_signature = signature
+        if (echo_identity_changed(signature, latest_signature)
+                or (echo.anchors[0].left > .5 and comparison_icons_visible(latest[0]) !=
+                    (echo.comparison_left is not None or echo.comparison_pending))):
             reader.equipped_names = equipped_names
             reader.reset_resonator()
             start_switch(game, keep_left=previous is not None and previous.keep_left)
@@ -290,20 +417,29 @@ def _scan_session(updates, stop, capture, prefer_gpu):
             continue
         pixels_changed = echo_panel_changed(signature, latest_signature)
         values = _echo_values(echo)
-        if scored is not None and values == _echo_values(scored.echo):
+        if (scored is not None and not review_status(scored.echo)
+                and values == _echo_values(scored.echo)):
             # Geometry and pixels may jitter while the stat values stay equal.
             # Keep the displayed result and compare from the frame OCR used
             # when a newer frame might already show different values.
             if any(abs(old.left - new.left) > 0.012 or abs(old.center_y - new.center_y) > 0.012
                    for old, new in zip(scored.echo.anchors, echo.anchors)):
-                scored = Update("已识别当前声骸", echo, game=game)
+                scored = replace(scored, echo=echo)
             scored_signature = echo_panel_signature(image if pixels_changed else latest[0], scored.echo)
             pending = None
             missed = 0
             publish(scored)
             stop.wait(WATCH_INTERVAL)
             continue
-        if scored is not None or pixels_changed:
+        if pixels_changed:
+            # A repeated cached read of a frame already overtaken by another one
+            # cannot confirm it. Drop it even if the selected card stayed put.
+            reader.equipped_names = equipped_names
+            start_switch(game)
+            stop.wait(.04)
+            continue
+        echo = provisional(echo)
+        if scored is not None and not review_status(echo) and not review_status(scored.echo):
             if pending is None or pending[0] != values or echo_identity_changed(pending[1], signature):
                 pending = values, signature
                 reader.equipped_names = equipped_names
@@ -311,13 +447,18 @@ def _scan_session(updates, stop, capture, prefer_gpu):
                     missed += 1
                     if missed >= OCCLUSION_GRACE_FRAMES:
                         publish(Update(PARTIAL_ECHO, clear=True, game=game, analyzing=True))
-                stop.wait(WATCH_INTERVAL)
+                stop.wait(.04)
                 continue
-        scored = Update("已识别当前声骸", echo, game=game)
-        scored_signature = signature if pixels_changed else latest_signature
+        if review_status(echo) == CHECKING:
+            review = Review(echo, image)
+        scored = Update(_status(echo), echo, game=game)
+        scored_signature = latest_signature
         prefer_tuning = echo.anchors[0].left < 0.5
         pending = None
         missed = 0
+        # Cover short and medium dwell times after an observed switch.
+        # The budget is finite and expires back to normal idle polling.
+        quick_probes = 40 if retry_transition and BURST_ENABLED else 0
         retry_transition = False
         publish(scored)
-        stop.wait(WATCH_INTERVAL)
+        stop.wait(.02 if review or quick_probes else WATCH_INTERVAL)

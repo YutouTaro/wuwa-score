@@ -4,10 +4,11 @@ import logging
 
 import numpy as np
 
-from onnxocr.onnx_paddleocr import ONNXPaddleOcr
 from onnxocr.predict_base import PredictBase
 from onnxocr.predict_det import TextDetector
 from onnxocr.predict_rec import TextRecognizer
+
+from .predictors import DetailOcr
 
 
 PROVIDER = "DmlExecutionProvider"
@@ -38,6 +39,9 @@ class _DirectMLPredictor(PredictBase):
         )
 
         options = ort.SessionOptions()
+        # DirectML serializes graph execution. Avoid an idle CPU worker pool
+        # competing with capture, OpenCV and the UI under load.
+        options.intra_op_num_threads = 1
         options.enable_mem_pattern = False
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         options.log_severity_level = 3
@@ -62,11 +66,6 @@ class _DirectMLRecognizer(TextRecognizer, _DirectMLPredictor):
     probe_shape = (1, 3, 48, 320)
 
 
-class DirectMLOcr(ONNXPaddleOcr):
-    def _initialize_models(self, params):
-        self.text_detector = _DirectMLDetector(params)
-        self.text_recognizer = _DirectMLRecognizer(params)
-        self.use_angle_cls = False
-        self.drop_score = params.drop_score
-        self.args = params
-        self.crop_image_res_index = 0
+class DirectMLOcr(DetailOcr):
+    detector_type = _DirectMLDetector
+    recognizer_type = _DirectMLRecognizer

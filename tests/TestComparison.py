@@ -19,6 +19,42 @@ def panel(rows):
 
 
 class TestComparison(unittest.TestCase):
+    @patch("wuwa_score.overlay.font.Font")
+    def test_pinned_difference_on_single_panel(self, face):
+        face.return_value.metrics.return_value = 20
+        face.return_value.measure.return_value = 60
+        face.return_value.cget.return_value = -17
+        overlay = ScoreOverlay.__new__(ScoreOverlay)
+        overlay.canvas = Mock()
+        overlay._paint(1600, 900, Mock(sub_rows=(), anchors=()), Mock(current_score=33.22),
+                       "模板", mode="极简", pinned_score=Mock(current_score=35))
+        labels = [call.kwargs["text"] for call in overlay.canvas.create_text.call_args_list]
+        self.assertIn("较固定 -1.78 分", labels)
+
+    @patch("wuwa_score.ocr.selected_portrait", return_value=None)
+    @patch("wuwa_score.ocr.comparison_icons_visible", return_value=True)
+    def test_unreadable_left_keeps_right_crop_isolated(self, _icons, _portrait):
+        image = Image.new("RGB", (1600, 900))
+        reader = EchoReader(Mock())
+        right = panel([("重击", "9.4%")])
+
+        def boxes(key, crop, *_args, **_kwargs):
+            if key in (("panel", "right"), ("stats", "right")):
+                self.assertEqual(crop.width, round(1600 * .223))
+                return right
+            self.assertNotEqual(key, ("panel", False))
+            return []
+
+        reader._read_boxes = boxes
+        echo = reader.read(image, prefer_tuning=False)
+        self.assertTrue(echo.comparison_pending)
+        self.assertIsNone(echo.comparison_left)
+        self.assertEqual(echo.sub_rows[0].value, 9.4)
+        changed = image.copy()
+        ImageDraw.Draw(changed).rectangle((1190, 255, 1210, 275), fill="white")
+        self.assertTrue(echo_panel_changed(echo_panel_signature(image, echo),
+                                           echo_panel_signature(changed, echo)))
+
     @patch("wuwa_score.ocr.selected_portrait", return_value=None)
     def test_independent_columns_and_left_only_changes(self, _portrait):
         image = Image.new("RGB", (1600, 900))
@@ -113,3 +149,6 @@ class TestComparison(unittest.TestCase):
         self.assertIn("3", labels)
         self.assertNotIn("3", render("标准"))
         self.assertNotIn("8.10", render("极简"))
+        echo = replace(echo, comparison_left=replace(left, review="复核中"))
+        self.assertIn("暂估 0.00", render("极简"))
+        self.assertIn("复核中", render("详细"))
