@@ -1,7 +1,7 @@
 """Detailed overlay with a shorter potential line, the expected score and substat priority."""
 
-from wuwa_score.overlay import MAIN_COLOR, POTENTIAL_COLOR, TEMPLATE_COLOR, TIER_COLOR, ScoreOverlay
-from wuwa_score.scoring import format_target_probability
+from wuwa_score.overlay import MAIN_COLOR, POTENTIAL_COLOR, TEMPLATE_COLOR, TIER_COLOR, ScoreOverlay, final_summary
+from wuwa_score.scoring import EchoScoreResult, format_target_probability
 
 from .priority import wrap_substat_priority
 
@@ -39,12 +39,29 @@ class LocalOverlay(ScoreOverlay):
             self._mode = None
 
     def _paint_summary(self, width, height, summary, padding, beside_list):
+        # While OCR is still confirming values ("暂估") upstream passes a
+        # ScorePreview, which has only the current score and row scores.
+        if self._mode is not None and isinstance(self._score, EchoScoreResult):
+            summary = [self._final_line(text, color) for text, color in summary]
         # Upstream ends only the finished single-Echo detailed summary with
         # the "<template>评分" line. Reviews, comparisons and notices do not.
-        if (self._mode == "详细" and self._score is not None and summary
+        if (self._mode == "详细" and isinstance(self._score, EchoScoreResult) and summary
                 and summary[-1][1] == TEMPLATE_COLOR and summary[-1][0].endswith("评分")):
             summary = self._detailed_summary(width, summary, padding, beside_list)
         super()._paint_summary(width, height, summary, padding, beside_list)
+
+    def _final_line(self, text, color):
+        """For a finished Echo show the score itself, not its distance to the target.
+
+        ``达标 · 超出 2.31 分 · 双暴`` becomes ``达标 · 42.31 分 · 双暴``.
+        """
+        score = self._score
+        if text != final_summary(score):
+            return text, color
+        delta = round(score.current_score - score.target, 2)
+        result = "达标" if delta > 0 else "未达标" if delta < 0 else "刚好达标"
+        crit = "双暴" if score.double_crit_probability == 1 else "无双暴"
+        return f"{result} · {score.current_score:.2f} 分 · {crit}", color
 
     def _detailed_summary(self, width, summary, padding, beside_list):
         """Show the expected score instead of the target line, then append priority lines.

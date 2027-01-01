@@ -14,6 +14,7 @@ from wuwa_local.priority import substat_priority
 from wuwa_score import app
 from wuwa_score.git_support import find_git
 from wuwa_score.recognition import Echo, StatAnchor, StatRow
+from wuwa_score.scoring import preview_score
 
 
 @contextmanager
@@ -84,6 +85,35 @@ class TestLocalApp(unittest.TestCase):
             texts, _ = self.paint(window, "标准")
             self.assertTrue(any(text.startswith("≥") for text in texts))
             self.assertFalse(any(text.startswith("暴击 = 暴伤") for text in texts))
+
+    def test_finished_echo_shows_its_score_instead_of_the_gap(self):
+        subs = (StatRow("暴击", 10.5, "10.5%"), StatRow("暴击伤害", 21, "21%"), StatRow("攻击%", 11.6, "11.6%"),
+                StatRow("共鸣技能", 11.6, "11.6%"), StatRow("攻击", 60, "60"))
+        anchors = tuple(StatAnchor(.8, .3 + index * .05) for index in range(5))
+        with local_window("今汐-通用") as window:
+            window.echo = Echo(3, (), subs, anchors=anchors)
+            window.render()
+            score = window.score
+            for mode in ("详细", "标准"):
+                with self.subTest(mode=mode):
+                    window.overlay._paint(1600, 900, window.echo, score, "今汐-通用（自动匹配）", mode=mode)
+                    canvas = window.overlay.canvas
+                    texts = [canvas.itemcget(i, "text") for i in canvas.find_all() if canvas.type(i) == "text"]
+                    self.assertIn(f"达标 · {score.current_score:.2f} 分 · 双暴", texts)
+                    self.assertFalse(any("超出" in text or "还差" in text for text in texts))
+
+    def test_provisional_review_keeps_upstream_summary(self):
+        # Upstream shows "暂估" with a ScorePreview, which has no forecast fields.
+        subs = (StatRow("暴击", 10.5, "10.5%"), StatRow("暴击伤害", 21, "21%"))
+        with local_window("今汐-通用") as window:
+            echo = Echo(3, (), subs, anchors=(StatAnchor(.8, .4), StatAnchor(.8, .45)), review="确认中")
+            preview = preview_score("今汐-通用", echo)
+            for mode in ("详细", "标准"):
+                with self.subTest(mode=mode):
+                    window.overlay._paint(1600, 900, echo, preview, "今汐-通用（自动匹配）", mode=mode)
+                    canvas = window.overlay.canvas
+                    texts = [canvas.itemcget(i, "text") for i in canvas.find_all() if canvas.type(i) == "text"]
+                    self.assertTrue(any("暂估" in text for text in texts))
 
     @unittest.skipIf(find_git() is None, "Git is not installed")
     def test_checkout_check_reports_upstream_commits_without_merging(self):
